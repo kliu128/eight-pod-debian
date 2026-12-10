@@ -112,6 +112,10 @@ inside the hub. They are not read on the machine that runs these scripts.
 
 ## Licenses
 
-Files under `dts/ksrc/linux-source-6.12/` are unmodified Linux kernel files under the license
-each names in its SPDX line (`dts/ksrc/COPYING` has the GPL-2.0 text). The DKMS packaging is ISC
-(`dkms/mt7663s-dkms/debian/copyright`).
+- Everything not listed below is MIT (`LICENSE`).
+- `dts/mt8365-eight-pod.dts` and `dts/mt8365-eight-pod-noemmc.dts` are GPL-2.0, because they are
+  based on the kernel's `mt8365-evk.dts`.
+- `dts/ksrc/linux-source-6.12/` holds unmodified Linux kernel files, each under the license its
+  SPDX line names. `dts/ksrc/COPYING` has the GPL-2.0 text.
+- `dkms/mt7663s-dkms/` is ISC (`debian/copyright`). It contains no driver source; the driver is
+  taken from the kernel source package when the module is built.

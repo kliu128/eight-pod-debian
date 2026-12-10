@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+// SPDX-License-Identifier: GPL-2.0
 /*
  * Eight Sleep Pod hub -- MediaTek MT8365 (Genio 350), MT6357 PMIC,
  * 4 GiB RAM, eMMC on MSDC0, MT7663 WiFi/BT on MSDC2 (SDIO).

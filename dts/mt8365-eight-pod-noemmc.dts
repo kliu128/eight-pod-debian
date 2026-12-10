@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+// SPDX-License-Identifier: GPL-2.0
 /*
  * Eight Sleep Pod hub, RAM-only test variant: identical to
  * mt8365-eight-pod.dts except that the eMMC host (MSDC0) is disabled, so the
