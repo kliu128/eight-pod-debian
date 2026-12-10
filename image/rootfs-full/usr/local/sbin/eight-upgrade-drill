@@ -1,0 +1,636 @@
+#!/bin/sh
+# eight-upgrade-drill <command>
+#
+# The kernel upgrade drill of the Eight Pod RAM image: what "apt upgrade" has to do on the
+# real (flash) install, rehearsed in RAM. Every command ends in a compact PASS/FAIL report.
+#
+#   status         kernels, DKMS, the boot menu (default entry and its files), trial-boot
+#                  state and the eight-fw-setenv log
+#   upgrade        apt-get update && apt-get -y dist-upgrade, then check: new kernel with
+#                  matching headers and linux-source, mt7663s built by DKMS, initrd with the
+#                  RAM-root boot method, extlinux.conf, default entry, trial boot armed
+#   break-dkms [--only] [--force]
+#                  make the next DKMS build fail: hide the linux-source tarball and the saved
+#                  source copies and put linux-source on hold; then (unless --only) throw
+#                  away the module of the newest kernel and reconfigure that kernel, and
+#                  check that eight-menu-guard demotes it.
+#                  With --only nothing is rebuilt: run it BEFORE "upgrade" to rehearse a
+#                  kernel upgrade whose DKMS build fails ("upgrade" then checks that the
+#                  new kernel is installed but demoted).
+#   unbreak-dkms   release the hold, put the hidden files back, fetch the linux-source that
+#                  matches the newest kernel if need be, build the missing modules, check
+#                  that the newest kernel is the default entry again
+#   kexec [eight-kexec-menu options]
+#                  boot the menu's default entry in RAM (eight-kexec-menu); with -n it stops
+#                  after "kexec -l" and reports the memory peak
+#   log [name]     show the log of the last run (upgrade, break-dkms, unbreak-dkms, kexec)
+#
+# Long steps never depend on the SSH session: they run as a transient systemd unit
+# (eight-drill-<name>.service; without systemd: setsid + nohup) writing to
+# /var/log/eight-drill/<name>.log, and the command only follows that log. If the link
+# drops, run the same command again: it re-attaches while the step is still running.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+SELF=/usr/local/sbin/eight-upgrade-drill
+LOGDIR=/var/log/eight-drill
+RUN=/run/eight-drill
+HID=/var/lib/eight-drill/hidden
+STATE=/var/lib/eight-boot
+CONF=/boot/extlinux/extlinux.conf
+FWLOG=/run/eight-fw-setenv.log
+FDT_WANT=/boot/dtb/mt8365-eight-pod.dtb
+EIGHT_REQUIRED_MODULE=mt7663s
+EIGHT_SLOT=b
+EIGHT_RETRIES=3
+EIGHT_SUCCESS_NO=0
+EIGHT_SUCCESS_YES=1
+[ -r /etc/default/eight-boot ] && . /etc/default/eight-boot
+: "${EIGHT_VAR_SUCCESS:=boot_${EIGHT_SLOT}_success}"
+: "${EIGHT_VAR_RETRY:=retry_boot_${EIGHT_SLOT}}"
+MODULE=$EIGHT_REQUIRED_MODULE
+
+usage() {
+	sed -n '2,/^# Long steps/p' "$0" | sed '$d; s/^# \{0,1\}//'
+	exit 2
+}
+
+# ---------------------------------------------------------------- report helpers
+PASS=0
+FAIL=0
+ok() {
+	PASS=$((PASS + 1))
+	echo "  PASS  $*"
+}
+bad() {
+	FAIL=$((FAIL + 1))
+	echo "  FAIL  $*"
+}
+note() { echo "  ....  $*"; }
+check() { # $1 = what; rest = command that must succeed
+	_d=$1
+	shift
+	if "$@" > /dev/null 2>&1; then ok "$_d"; else bad "$_d"; fi
+}
+result() { # $1 = command name
+	if [ "$FAIL" = 0 ]; then
+		echo "RESULT $1: PASS ($PASS checks)"
+		return 0
+	fi
+	echo "RESULT $1: FAIL ($FAIL of $((PASS + FAIL)) checks failed)"
+	return 1
+}
+hdr() { echo "== $*"; }
+# has_line <grep options/pattern>: true if stdin has a matching line. Reads all of it:
+# under systemd SIGPIPE is ignored, and a writer cut short by "grep -q" reports I/O errors.
+has_line() { [ "$(grep -c "$@")" -gt 0 ]; }
+
+# ---------------------------------------------------------------- facts
+kernels() { # installed kernel releases, newest first
+	if command -v linux-version > /dev/null; then
+		linux-version list | linux-version sort --reverse
+	else
+		ls /boot/vmlinuz-* 2> /dev/null | sed 's#.*/vmlinuz-##' | sort -rV
+	fi
+}
+has_module() { # $1 = kernel release
+	ls "/lib/modules/$1/updates/dkms/$MODULE".ko* > /dev/null 2>&1 && return 0
+	_f=$(modinfo -k "$1" -F filename "$MODULE" 2> /dev/null) || return 1
+	[ -n "$_f" ] || return 1
+	[ "$_f" = "(builtin)" ] || [ -e "$_f" ]
+}
+module_file() { modinfo -k "$1" -F filename "$MODULE" 2> /dev/null; }
+pkgver() { dpkg-query -W -f '${Version}' "$1" 2> /dev/null; }
+series() { echo "$1" | cut -d. -f1,2; } # 6.12.121+deb13-arm64 -> 6.12
+dkms_version() { dkms status "$MODULE" 2> /dev/null | sed -n "s#^$MODULE/\([^,:]*\).*#\1#p" | head -n 1; }
+menu_default() { awk '$1 == "default" { print $2; exit }' "$CONF" 2> /dev/null; }
+menu_labels() { awk '$1 == "label" { print $2 }' "$CONF" 2> /dev/null; }
+menu_field() { # $1 = label, $2 = keyword
+	awk -v want="$1" -v key="$2" '
+		$1 == "label" { cur = $2; next }
+		cur == want && $1 == key { $1 = ""; sub(/^[ \t]+/, ""); print; exit }
+	' "$CONF" 2> /dev/null
+}
+menu_rel() { # $1 = label -> kernel release
+	_b=$(menu_field "$1" linux)
+	_b=${_b##*/}
+	echo "${_b#*-}"
+}
+resolve() {
+	if [ -e "$1" ]; then echo "$1"; elif [ -e "/boot$1" ]; then echo "/boot$1"; else echo "$1"; fi
+}
+mem_avail() { awk '$1 == "MemAvailable:" { print int($2 / 1024) }' /proc/meminfo; }
+uptime_s() { cut -d. -f1 /proc/uptime; }
+rootfs_used() { df -m / 2> /dev/null | awk 'NR == 2 { print $3 " MB used, " $4 " MB free" }'; }
+fwlog_tail_is_arm() { # the last two eight-fw-setenv calls are "arm a trial"
+	[ "$(tail -n 2 "$FWLOG" 2> /dev/null | tr '\n' ';')" = "$EIGHT_VAR_SUCCESS $EIGHT_SUCCESS_NO;$EIGHT_VAR_RETRY $EIGHT_RETRIES;" ]
+}
+hidden_active() { [ -e "$HID/active" ]; }
+
+# ---------------------------------------------------------------- detached jobs
+have_systemd() { [ -d /run/systemd/system ]; }
+job_running() { # $1 = name
+	if have_systemd; then
+		systemctl is-active --quiet "eight-drill-$1.service"
+	else
+		[ -s "$RUN/$1.pid" ] && kill -0 "$(cat "$RUN/$1.pid")" 2> /dev/null
+	fi
+}
+any_job_running() {
+	for _j in upgrade break-dkms unbreak-dkms kexec; do
+		job_running "$_j" && { echo "$_j"; return 0; }
+	done
+	return 1
+}
+job_start() { # $1 = name; rest = arguments of the job
+	_name=$1
+	shift
+	mkdir -p "$LOGDIR" "$RUN"
+	_log=$LOGDIR/$_name.log
+	rm -f "$RUN/$_name.rc"
+	{
+		echo
+		echo "===== $_name $* : $(date -u +%Y-%m-%dT%H:%M:%SZ) ====="
+	} >> "$_log"
+	if have_systemd; then
+		systemctl reset-failed "eight-drill-$_name.service" 2> /dev/null
+		systemd-run --quiet --collect --unit="eight-drill-$_name" \
+			--property=StandardOutput="append:$_log" --property=StandardError="append:$_log" \
+			--setenv=EIGHT_KEXEC_FG=1 --setenv=DEBIAN_FRONTEND=noninteractive \
+			"$SELF" --job "$_name" "$@" || return 1
+	else
+		EIGHT_KEXEC_FG=1 DEBIAN_FRONTEND=noninteractive setsid nohup "$SELF" --job "$_name" "$@" >> "$_log" 2>&1 < /dev/null &
+		echo $! > "$RUN/$_name.pid"
+	fi
+}
+job_follow() { # $1 = name, $2 = first log line to show; sets JOBRC
+	_name=$1
+	_log=$LOGDIR/$_name.log
+	echo "-- $_log (the step runs detached; a dropped session does not stop it)"
+	tail -n "+${2:-1}" -f "$_log" 2> /dev/null &
+	_tp=$!
+	# The job writes its exit status when it ends; "not running" only counts after 15 s in a row
+	# without one: while systemd re-executes itself (an upgrade of the systemd package does that)
+	# systemctl cannot reach it for a moment, and that is not the end of the job.
+	_miss=0
+	while [ ! -e "$RUN/$_name.rc" ]; do
+		if job_running "$_name"; then
+			_miss=0
+		else
+			_miss=$((_miss + 1))
+			[ "$_miss" -lt 15 ] || break
+		fi
+		sleep 1
+	done
+	sleep 1
+	kill "$_tp" 2> /dev/null
+	wait "$_tp" 2> /dev/null
+	JOBRC=$(cat "$RUN/$_name.rc" 2> /dev/null || echo 255)
+	echo "-- end of $_log (exit status $JOBRC)"
+}
+run_job() { # $1 = name; rest = job arguments. Attach if it is already running.
+	_n=$1
+	shift
+	mkdir -p "$LOGDIR" "$RUN"
+	if job_running "$_n"; then
+		echo "$_n is already running: attaching to it"
+		job_follow "$_n" 1
+		return
+	fi
+	_other=$(any_job_running) && { echo "another step is running: $_other (eight-upgrade-drill log $_other)"; exit 1; }
+	_from=1
+	[ ! -f "$LOGDIR/$_n.log" ] || _from=$(($(wc -l < "$LOGDIR/$_n.log") + 1))
+	job_start "$_n" "$@" || { echo "could not start the detached step"; exit 1; }
+	job_follow "$_n" "$_from"
+}
+run() {
+	echo "+ $*"
+	"$@"
+}
+
+# ---------------------------------------------------------------- jobs (run detached)
+job_upgrade() {
+	rc=0
+	run apt-get update || rc=1
+	run apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade || rc=1
+	run apt-get clean
+	return $rc
+}
+
+hide() { # $1 = file, $2 = directory under $HID
+	[ -e "$1" ] || return 0
+	mkdir -p "$HID/$2"
+	mv -f "$1" "$HID/$2/" && echo "hidden: $1"
+}
+job_break_dkms() {
+	only=
+	force=
+	for a in "$@"; do
+		case "$a" in --only) only=1 ;; --force) force=1 ;; esac
+	done
+	mkdir -p "$HID"
+	: > "$HID/active"
+	for f in /usr/src/linux-source-*.tar.*; do hide "$f" usr-src; done
+	for f in /var/lib/mt7663s-dkms/*.tar.xz; do hide "$f" saved; done
+	# an upgrade would bring a new tarball along with a newer linux-source: hold it
+	for p in $(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-source-*' 2> /dev/null | sed -n 's/^ii  *//p'); do
+		grep -qx "$p" "$HID/held" 2> /dev/null && continue
+		apt-mark hold "$p" > /dev/null && echo "$p" >> "$HID/held" && echo "on hold: $p"
+	done
+	echo "DKMS can no longer find kernel source for $MODULE: its next build fails"
+	[ -z "$only" ] || return 0
+
+	target=
+	others=0
+	for k in $(kernels); do
+		has_module "$k" || continue
+		if [ -z "$target" ]; then target=$k; else others=$((others + 1)); fi
+	done
+	[ -n "$target" ] || { echo "no installed kernel has $MODULE: nothing to throw away"; return 1; }
+	if [ "$others" = 0 ] && [ -z "$force" ]; then
+		echo "REFUSED: $target is the only kernel with $MODULE. Throwing its module away leaves no"
+		echo "kernel with WiFi (run \"upgrade\" first, or use --only, or --force)."
+		return 1
+	fi
+	echo "$target" > "$HID/target"
+	v=$(dkms_version)
+	run dkms unbuild "$MODULE/$v" -k "$target" || return 1
+	# postinst "configure" again: depmod, then the kernel hooks (DKMS, initramfs, boot menu, guard)
+	run dpkg-reconfigure -fnoninteractive "linux-image-$target"
+	echo "dpkg-reconfigure exit status: $?"
+	return 0
+}
+job_unbreak_dkms() {
+	rc=0
+	if [ -s "$HID/held" ]; then
+		while read -r p; do
+			apt-mark unhold "$p" > /dev/null && echo "hold released: $p"
+		done < "$HID/held"
+	fi
+	for f in "$HID"/usr-src/*; do
+		[ -e "$f" ] || continue
+		if [ -e "/usr/src/${f##*/}" ]; then
+			echo "kept the newer /usr/src/${f##*/}, dropping the hidden copy"
+			rm -f "$f"
+		else
+			mv -f "$f" /usr/src/ && echo "restored: /usr/src/${f##*/}"
+		fi
+	done
+	mkdir -p /var/lib/mt7663s-dkms
+	for f in "$HID"/saved/*; do
+		[ -e "$f" ] || continue
+		if [ -e "/var/lib/mt7663s-dkms/${f##*/}" ]; then rm -f "$f"; else mv -f "$f" /var/lib/mt7663s-dkms/ && echo "restored: /var/lib/mt7663s-dkms/${f##*/}"; fi
+	done
+	rm -rf "$HID"
+	# a kernel that arrived while linux-source was on hold needs its own source version
+	new=$(kernels | head -n 1)
+	if ! has_module "$new"; then
+		s=$(series "$new")
+		kv=$(pkgver "linux-image-$new")
+		sv=$(pkgver "linux-source-$s")
+		if [ -n "$sv" ] && [ "${kv%-*}" != "${sv%-*}" ]; then
+			echo "linux-source-$s is $sv, kernel $new is $kv: fetching the matching source"
+			run apt-get -y install "linux-source-$s" || rc=1
+			run apt-get clean
+		fi
+	fi
+	for k in $(kernels); do
+		has_module "$k" && continue
+		if [ ! -e "/lib/modules/$k/build/Makefile" ]; then
+			echo "kernel $k: no headers, cannot build $MODULE"
+			continue
+		fi
+		run dkms autoinstall -k "$k" || rc=1
+	done
+	run eight-menu-guard || true
+	return $rc
+}
+job_kexec() {
+	EIGHT_KEXEC_FG=1 /usr/local/sbin/eight-kexec-menu "$@"
+}
+
+# ---------------------------------------------------------------- checks shared by the reports
+check_kernel() { # $1 = release: everything a bootable kernel of this system needs
+	k=$1
+	check "headers for $k (/lib/modules/$k/build)" test -e "/lib/modules/$k/build/Makefile"
+	if dkms status "$MODULE" -k "$k" 2> /dev/null | has_line ': installed'; then
+		ok "dkms: $(dkms status "$MODULE" -k "$k" | head -n 1)"
+	else
+		bad "dkms: $MODULE is not installed for $k ($(dkms status "$MODULE" -k "$k" 2>&1 | head -n 1))"
+	fi
+	if has_module "$k"; then
+		case "$(modinfo -k "$k" -F vermagic "$MODULE" 2> /dev/null)" in
+		"$k "*) ok "module $(module_file "$k") (vermagic $k)" ;;
+		*) bad "module $(module_file "$k"): vermagic is not for $k" ;;
+		esac
+	else
+		bad "no $MODULE module for $k"
+	fi
+	check_initrd "$k"
+}
+check_initrd() { # $1 = release
+	i=/boot/initrd.img-$1
+	if [ ! -f "$i" ]; then
+		bad "$i missing"
+		return
+	fi
+	l=$(lsinitramfs "$i" 2> /dev/null)
+	miss=
+	for want in 'scripts/eightram$' 'scripts/init-top/00-eight-wdt$' '/mtk_wdt\.ko' '/loop\.ko' '/squashfs\.ko' '/overlay\.ko' 'bin/cp$'; do
+		echo "$l" | has_line "$want" || miss="$miss $want"
+	done
+	if [ -z "$miss" ]; then
+		ok "$i ($(($(stat -c %s "$i") / 1048576)) MB): eightram, 00-eight-wdt, mtk_wdt, loop, squashfs, overlay, cp"
+	else
+		bad "$i lacks:$miss"
+	fi
+}
+check_menu() { # every entry complete; prints the entries
+	[ -s "$CONF" ] || { bad "$CONF missing"; return; }
+	n=0
+	for lab in $(menu_labels); do
+		n=$((n + 1))
+		rel=$(menu_rel "$lab")
+		lin=$(menu_field "$lab" linux)
+		ini=$(menu_field "$lab" initrd)
+		fdt=$(menu_field "$lab" fdt)
+		app=$(menu_field "$lab" append)
+		why=
+		[ -n "$lin" ] && [ -f "$(resolve "$lin")" ] || why="$why kernel-missing"
+		[ -n "$ini" ] && [ -f "$(resolve "$ini")" ] || why="$why initrd-missing"
+		[ "$fdt" = "$FDT_WANT" ] && [ -f "$(resolve "$fdt")" ] || why="$why fdt(${fdt:-none})"
+		for t in root=PARTLABEL=rootfs_b watchdog.open_timeout=120 net.ifnames=0; do
+			case " $app " in *" $t "*) ;; *) why="$why no-$t" ;; esac
+		done
+		if [ -z "$why" ]; then
+			ok "menu $lab = $rel: linux, initrd, fdt $fdt, append ok"
+		else
+			bad "menu $lab = $rel:$why"
+		fi
+	done
+	[ "$n" -gt 0 ] || bad "$CONF has no entries"
+}
+check_demoted() { # $1 = kernel that must be demoted, $2 = job whose log shows how
+	t=$1
+	dlog=$LOGDIR/$2.log
+	dlast=$(awk '/^===== / { n = NR } END { print n + 0 }' "$dlog" 2> /dev/null)
+	seg() { tail -n "+${dlast:-1}" "$dlog" 2> /dev/null; }
+	if [ -n "$t" ] && ! has_module "$t"; then ok "kernel $t has no $MODULE (DKMS build failed as intended)"; else bad "kernel ${t:-?} has $MODULE"; fi
+	if seg | has_line 'dkms-eight: DKMS FAILED'; then ok "the DKMS failure was reported, and did not stop the kernel's postinst"; else bad "no DKMS failure in the log"; fi
+	if [ -z "$(dpkg --audit 2>&1)" ]; then ok "dpkg: no half-installed or unconfigured packages"; else bad "dpkg --audit: $(dpkg --audit 2>&1 | head -n 3 | tr '\n' ' ')"; fi
+	check "kernel $t has its initrd" test -f "/boot/initrd.img-$t"
+	inmenu=
+	for lab in $(menu_labels); do [ "$(menu_rel "$lab")" = "$t" ] && inmenu=$lab; done
+	d=$(menu_default)
+	drel=$(menu_rel "$d")
+	if [ -n "$inmenu" ]; then ok "kernel $t is in the menu ($inmenu)"; else bad "kernel $t is not in the menu"; fi
+	if [ -n "$inmenu" ] && [ "$d" != "$inmenu" ] && has_module "$drel"; then
+		ok "DEMOTED: default entry is $d = $drel (has $MODULE), not $inmenu = $t"
+	else
+		bad "default entry is $d = $drel"
+	fi
+	if seg | has_line 'eight-menu-guard: KERNEL DEMOTED'; then ok "eight-menu-guard printed the demotion banner"; else bad "no demotion banner in the log"; fi
+	eight-menu-guard --check > /dev/null 2>&1
+	if [ $? = 3 ]; then ok "eight-menu-guard --check: exit status 3 (default is not the newest kernel)"; else bad "eight-menu-guard --check: unexpected exit status"; fi
+	if [ "$(cat "$STATE/default-kernel" 2> /dev/null)" = "$drel" ]; then ok "recorded default kernel: $drel"; else bad "recorded default kernel is $(cat "$STATE/default-kernel" 2> /dev/null), not $drel"; fi
+}
+show_menu() {
+	hdr "$CONF"
+	sed -e '/^[[:space:]]*$/d' -e 's/^/    /' "$CONF" 2> /dev/null
+}
+show_fwlog() {
+	hdr "$FWLOG (stub: what would have been written to the U-Boot environment)"
+	if [ -s "$FWLOG" ]; then sed 's/^/    /' "$FWLOG"; else echo "    (empty)"; fi
+}
+
+# ---------------------------------------------------------------- commands
+cmd_status() {
+	hdr "system"
+	note "running kernel $(uname -r), uptime $(uptime_s) s, entered by: $(grep -q 'boot=eightram' /proc/cmdline 2> /dev/null && echo 'eight-kexec-menu (boot=eightram)' || echo 'first-stage image or not booted')"
+	[ -s /var/log/eight-kexec-menu.last ] && sed 's/^/        /' /var/log/eight-kexec-menu.last
+	note "memory: $(mem_avail) MB available; root overlay: $(rootfs_used)"
+	command -v eight-hold > /dev/null && [ -d /run/systemd/system ] && note "$(eight-hold 2>&1 | head -n 1)"
+	j=$(any_job_running) && note "a drill step is running: $j (eight-upgrade-drill log $j)"
+	if [ -z "$(dpkg --audit 2>&1)" ]; then ok "dpkg: no half-installed or unconfigured packages"; else bad "dpkg --audit: $(dpkg --audit 2>&1 | head -n 3 | tr '\n' ' ')"; fi
+
+	hdr "kernels (newest first)"
+	for k in $(kernels); do
+		note "$k  linux-image $(pkgver "linux-image-$k")  headers: $([ -e "/lib/modules/$k/build/Makefile" ] && echo yes || echo NO)  initrd: $([ -f "/boot/initrd.img-$k" ] && echo yes || echo NO)  $MODULE: $(has_module "$k" && module_file "$k" || echo NO)"
+	done
+	s=$(series "$(kernels | head -n 1)")
+	note "linux-source-$s $(pkgver "linux-source-$s"): $(ls /usr/src/linux-source-"$s".tar.* 2> /dev/null || echo 'no tarball here (eight-kexec-menu leaves it out of the RAM root; break-dkms hides it)'); saved copies: $(ls /var/lib/mt7663s-dkms 2> /dev/null | tr '\n' ' ')"
+	hidden_active && note "DKMS IS BROKEN ON PURPOSE (break-dkms): $(find "$HID" -type f ! -name active ! -name target | tr '\n' ' ')"
+	hdr "dkms status"
+	dkms status 2>&1 | sed 's/^/    /'
+
+	show_menu
+	check_menu
+	d=$(menu_default)
+	drel=$(menu_rel "$d")
+	first=$(menu_labels | head -n 1)
+	if [ -n "$d" ] && has_module "$drel"; then ok "default entry $d = $drel has $MODULE"; else bad "default entry ${d:-none} = $drel has NO $MODULE"; fi
+	if [ "$d" = "$first" ]; then
+		ok "default entry is the newest kernel in the menu"
+	else
+		note "default entry $d is NOT the newest ($first = $(menu_rel "$first")): demoted by eight-menu-guard"
+	fi
+	check "eight-menu-guard agrees with the default line" sh -c 'eight-menu-guard --check; r=$?; [ $r = 0 ] || [ $r = 3 ]'
+	[ -n "$drel" ] && check_initrd "$drel"
+
+	hdr "trial boot"
+	eight-boot-trial show 2>&1 | sed 's/^/    /'
+	result status
+}
+
+cmd_upgrade() {
+	before=$(kernels | head -n 1)
+	if ! { [ -e "$RUN/upgrade.before" ] && job_running upgrade; }; then
+		mkdir -p "$RUN"
+		echo "$before" > "$RUN/upgrade.before"
+		if [ -f "$FWLOG" ]; then wc -l < "$FWLOG" > "$RUN/upgrade.fwlines"; else echo 0 > "$RUN/upgrade.fwlines"; fi
+	fi
+	before=$(cat "$RUN/upgrade.before")
+	t0=$(uptime_s)
+	note "before: newest kernel $before; memory $(mem_avail) MB available; root overlay $(rootfs_used)"
+	run_job upgrade
+	note "after: $(($(uptime_s) - t0)) s; memory $(mem_avail) MB available; root overlay $(rootfs_used)"
+	hdr "checks"
+	if [ "$JOBRC" = 0 ]; then ok "apt-get update, dist-upgrade: exit status 0"; else bad "apt-get update / dist-upgrade failed (exit status $JOBRC), see $LOGDIR/upgrade.log"; fi
+	if [ -z "$(dpkg --audit 2>&1)" ]; then ok "dpkg: no half-installed or unconfigured packages"; else bad "dpkg --audit: $(dpkg --audit 2>&1 | head -n 3 | tr '\n' ' ')"; fi
+	new=$(kernels | head -n 1)
+	if [ "$new" != "$before" ]; then
+		ok "new kernel $new (linux-image $(pkgver "linux-image-$new")), was $before"
+	else
+		note "no newer kernel was installed (newest is still $new)"
+	fi
+	if hidden_active; then
+		note "DKMS IS BROKEN ON PURPOSE (break-dkms): the new kernel must be installed, but DEMOTED"
+		if [ "$new" = "$before" ]; then bad "no newer kernel was installed: nothing to demote"; else check_demoted "$new" upgrade; fi
+		if [ "$(wc -l < "$FWLOG" 2> /dev/null || echo 0)" = "$(cat "$RUN/upgrade.fwlines" 2> /dev/null || echo 0)" ]; then
+			ok "no trial armed: the default kernel did not change ($FWLOG untouched)"
+		else
+			bad "eight-fw-setenv was called although the default kernel did not change"
+		fi
+		show_menu
+		show_fwlog
+		echo "  next: eight-upgrade-drill unbreak-dkms"
+		result "upgrade (DKMS broken on purpose)"
+		return
+	fi
+	s=$(series "$new")
+	kv=$(pkgver "linux-image-$new")
+	sv=$(pkgver "linux-source-$s")
+	if [ -n "$sv" ] && [ "${kv%-*}" = "${sv%-*}" ] && ls /usr/src/linux-source-"$s".tar.* > /dev/null 2>&1; then
+		ok "linux-source-$s $sv matches linux-image $kv"
+	else
+		bad "linux-source-$s ${sv:-not installed} does not match linux-image $kv (or its tarball is missing)"
+	fi
+	check_kernel "$new"
+	check_menu
+	first=$(menu_labels | head -n 1)
+	d=$(menu_default)
+	if [ "$(menu_rel "$first")" = "$new" ]; then ok "menu: newest kernel first ($first = $new)"; else bad "menu: first entry is $(menu_rel "$first"), not $new"; fi
+	if [ "$(menu_rel "$d")" = "$new" ]; then ok "menu: default entry $d = $new"; else bad "menu: default entry $d = $(menu_rel "$d"), not $new"; fi
+	check "eight-menu-guard --check: default is the newest kernel with $MODULE" eight-menu-guard --check
+	if [ "$(cat "$STATE/default-kernel" 2> /dev/null)" = "$new" ]; then
+		if [ "$(cat "$STATE/trial-kernel" 2> /dev/null)" = "$new" ]; then
+			if grep -qx "$EIGHT_VAR_SUCCESS $EIGHT_SUCCESS_NO" "$FWLOG" 2> /dev/null && grep -qx "$EIGHT_VAR_RETRY $EIGHT_RETRIES" "$FWLOG" 2> /dev/null; then
+				ok "trial boot armed for $new ($EIGHT_VAR_SUCCESS $EIGHT_SUCCESS_NO, $EIGHT_VAR_RETRY $EIGHT_RETRIES in $FWLOG)"
+			else
+				bad "trial boot for $new: the calls are not in $FWLOG"
+			fi
+		else
+			note "no trial pending for $new (already marked good, or it was the default before)"
+		fi
+	else
+		bad "recorded default kernel is $(cat "$STATE/default-kernel" 2> /dev/null), not $new"
+	fi
+	show_menu
+	show_fwlog
+	result upgrade
+}
+
+cmd_break_dkms() {
+	only=
+	for a in "$@"; do [ "$a" = --only ] && only=1; done
+	run_job break-dkms "$@"
+	hdr "checks"
+	if [ "$JOBRC" = 0 ]; then ok "break-dkms step: exit status 0"; else bad "break-dkms step failed (exit status $JOBRC)"; fi
+	if hidden_active && ! ls /usr/src/linux-source-*.tar.* > /dev/null 2>&1 && ! ls /var/lib/mt7663s-dkms/*.tar.xz > /dev/null 2>&1; then
+		ok "kernel source hidden: $(find "$HID" -type f ! -name active ! -name target | sed 's#.*/##' | tr '\n' ' ')"
+	else
+		bad "kernel source is not hidden"
+	fi
+	if [ -n "$only" ]; then
+		if [ -s "$HID/held" ]; then ok "on hold: $(tr '\n' ' ' < "$HID/held")"; else bad "linux-source is not on hold"; fi
+		note "--only: nothing rebuilt. The next kernel installation finds no matching source:"
+		note "  eight-upgrade-drill upgrade        (expects the new kernel DEMOTED)"
+		note "  eight-upgrade-drill unbreak-dkms"
+		result "break-dkms --only"
+		return
+	fi
+	check_demoted "$(cat "$HID/target" 2> /dev/null)" break-dkms
+	if fwlog_tail_is_arm; then
+		ok "trial boot re-armed for $drel (last calls in $FWLOG: $(tail -n 2 "$FWLOG" | tr '\n' ';'))"
+	else
+		bad "trial boot not re-armed for $drel"
+	fi
+	show_menu
+	show_fwlog
+	result break-dkms
+}
+
+cmd_unbreak_dkms() {
+	run_job unbreak-dkms
+	hdr "checks"
+	if [ "$JOBRC" = 0 ]; then ok "unbreak-dkms step: exit status 0"; else bad "unbreak-dkms step failed (exit status $JOBRC)"; fi
+	if hidden_active; then bad "still hidden: $HID"; else ok "nothing hidden any more"; fi
+	new=$(kernels | head -n 1)
+	s=$(series "$new")
+	check "linux-source-$s tarball is back" sh -c "ls /usr/src/linux-source-$s.tar.*"
+	kv=$(pkgver "linux-image-$new")
+	sv=$(pkgver "linux-source-$s")
+	if [ -n "$sv" ] && [ "${kv%-*}" = "${sv%-*}" ]; then ok "linux-source-$s $sv matches linux-image $kv"; else bad "linux-source-$s ${sv:-not installed} does not match linux-image $kv"; fi
+	if apt-mark showhold 2> /dev/null | has_line '^linux-source'; then bad "linux-source is still on hold"; else ok "no hold left on linux-source"; fi
+	check "saved source copy for $new" test -e "/var/lib/mt7663s-dkms/$new.tar.xz"
+	check_kernel "$new"
+	d=$(menu_default)
+	if [ "$(menu_rel "$d")" = "$new" ]; then ok "menu: default entry $d = $new again"; else bad "menu: default entry $d = $(menu_rel "$d"), not $new"; fi
+	check "eight-menu-guard --check: default is the newest kernel with $MODULE" eight-menu-guard --check
+	if [ "$(cat "$STATE/default-kernel" 2> /dev/null)" = "$new" ] && fwlog_tail_is_arm; then
+		ok "trial boot armed for $new (last calls in $FWLOG: $(tail -n 2 "$FWLOG" | tr '\n' ';'))"
+	else
+		note "no new trial armed (the default did not change in this step)"
+	fi
+	show_menu
+	show_fwlog
+	result unbreak-dkms
+}
+
+cmd_kexec() {
+	mode=real
+	for a in "$@"; do
+		case "$a" in -n | --dry-run) mode=dry ;; --build-only) mode=build ;; esac
+	done
+	hdr "before"
+	d=$(menu_default)
+	drel=$(menu_rel "$d")
+	note "running $(uname -r); menu default $d = $drel; memory $(mem_avail) MB available; root overlay $(rootfs_used)"
+	[ -d /run/systemd/system ] && command -v eight-hold > /dev/null && note "$(eight-hold 2>&1 | head -n 1)"
+	if [ "$mode" = real ]; then
+		echo "  The box leaves this kernel when the step reaches \"kexec -e\": this session freezes when"
+		echo "  WiFi is reset. Reconnect after 1-2 minutes and run: eight-upgrade-drill status"
+		echo "  If the new kernel does not come up healthy, net-health / the watchdog return to the stock OS."
+	fi
+	run_job kexec "$@"
+	hdr "checks"
+	if [ "$JOBRC" = 0 ]; then ok "eight-kexec-menu ($mode): exit status 0"; else bad "eight-kexec-menu ($mode): exit status $JOBRC"; fi
+	[ "$mode" = real ] && bad "still running the old kernel after a real kexec request"
+	[ "$mode" = dry ] && check "nothing left loaded (kexec_loaded = 0)" sh -c '[ "$(cat /sys/kernel/kexec_loaded)" = 0 ]'
+	result "kexec ($mode)"
+}
+
+cmd_log() {
+	n=${1:-}
+	if [ -z "$n" ]; then
+		ls -la "$LOGDIR" 2> /dev/null || echo "no logs yet"
+		return
+	fi
+	f=$LOGDIR/$n.log
+	[ -f "$f" ] || { echo "no $f"; return 1; }
+	last=$(awk '/^===== / { n = NR } END { print n + 0 }' "$f")
+	tail -n "+$last" "$f"
+	job_running "$n" && echo "($n is still running)"
+	return 0
+}
+
+# ---------------------------------------------------------------- main
+[ "$(id -u)" = 0 ] || { echo "eight-upgrade-drill: must be root" >&2; exit 1; }
+case "${1:-}" in
+--job)
+	# the detached part of a command
+	name=${2:?}
+	shift 2
+	trap '' HUP PIPE
+	mkdir -p "$RUN"
+	t0=$(uptime_s)
+	echo "[$name] start: memory $(mem_avail) MB available; root overlay $(rootfs_used)"
+	case "$name" in
+	upgrade) job_upgrade "$@" ;;
+	break-dkms) job_break_dkms "$@" ;;
+	unbreak-dkms) job_unbreak_dkms "$@" ;;
+	kexec) job_kexec "$@" ;;
+	*) echo "unknown job $name"; false ;;
+	esac
+	rc=$?
+	echo "[$name] end: exit status $rc after $(($(uptime_s) - t0)) s; memory $(mem_avail) MB available; root overlay $(rootfs_used)"
+	echo "$rc" > "$RUN/$name.rc"
+	exit "$rc"
+	;;
+status) shift; cmd_status "$@" ;;
+upgrade) shift; cmd_upgrade "$@" ;;
+break-dkms) shift; cmd_break_dkms "$@" ;;
+unbreak-dkms) shift; cmd_unbreak_dkms "$@" ;;
+kexec) shift; cmd_kexec "$@" ;;
+log) shift; cmd_log "$@" ;;
+*) usage ;;
+esac

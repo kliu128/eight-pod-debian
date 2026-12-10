@@ -1,0 +1,86 @@
+#!/bin/sh
+# eight-wdt-guard: the ONLY feeder of the hardware watchdog (mtk_wdt, 31 s).
+#
+# The watchdog is fed only while every hard limit holds. When one is exceeded the SoC is
+# reset at once (sysrq "b"), and if even that does not work the watchdog stops being fed and
+# resets the SoC ~31 s later. A reset cold-boots the stock OS, so nothing that hangs in
+# this RAM system (a stuck driver, a stuck return script, a dead network) can keep the box
+# offline. If this process dies, its descriptor closes without the magic byte and the
+# watchdog bites too.
+#
+# Hard limits (the "soft" actions of deadman/net-health come first and try to return nicely):
+#   deadline  uptime > dead-man deadline + 150 s        (/run/eight-deadman.deadline, eight-hold)
+#   network   no healthy check for HEALTH_MIN*60+150 s  (/run/eight-net-ok, eight-net-health)
+#   return    eight-return.sh running for > 120 s       (/run/eight-return.started)
+WD=${EIGHT_WDT:-/dev/watchdog0}
+DEADLINE=/run/eight-deadman.deadline
+NETOK=/run/eight-net-ok
+RET=/run/eight-return.started
+HEALTH_MIN=5
+DEADMAN_MIN=20
+HEALTH_REQUIRE="wifi route reach tailscale"
+[ -r /etc/eight-test.env ] && . /etc/eight-test.env
+case "$HEALTH_MIN" in '' | *[!0-9]*) HEALTH_MIN=5 ;; esac
+case "$DEADMAN_MIN" in '' | *[!0-9]*) DEADMAN_MIN=20 ;; esac
+HARD_NET=$((HEALTH_MIN * 60 + 150))
+HARD_DEAD=150
+HARD_RET=120
+
+say() {
+	echo "eight-wdt-guard: $*"
+	echo "eight-wdt-guard: $*" > /dev/kmsg 2> /dev/null
+}
+up() {
+	read -r _u _r < /proc/uptime
+	echo "${_u%%.*}"
+}
+val() { # $1 = file, $2 = default; prints the first word if it is a number or "off"
+	_v=
+	[ -r "$1" ] && read -r _v _r < "$1" 2> /dev/null
+	case "$_v" in off) echo off ;; '' | *[!0-9]*) echo "$2" ;; *) echo "$_v" ;; esac
+}
+
+trap '' TERM HUP INT PIPE
+FEED=1
+if [ ! -c "$WD" ]; then
+	# no driver: a watchdog left armed by the previous kernel resets the SoC by itself
+	say "no $WD: not feeding, hard limits are enforced by SoC reset only"
+	FEED=0
+elif (exec 3> "$WD") 2> /dev/null; then
+	# (a failing "exec" redirection would end a POSIX shell, hence the probe in a subshell)
+	exec 3> "$WD"
+else
+	say "cannot open $WD (the kernel stops feeding it at watchdog.open_timeout): hard limits by SoC reset only"
+	FEED=0
+fi
+say "feed=$FEED; hard limits: deadline+${HARD_DEAD}s, network ${HARD_NET}s, return ${HARD_RET}s"
+
+while :; do
+	now=$(up)
+	why=
+	d=$(val "$DEADLINE" $((DEADMAN_MIN * 60)))
+	if [ "$d" != off ] && [ "$now" -ge $((d + HARD_DEAD)) ]; then why="dead-man deadline ${d}s passed"; fi
+	case " $HEALTH_REQUIRE " in
+	*" none "*) ;;
+	*)
+		last=$(val "$NETOK" 0)
+		[ "$last" = off ] && last=0
+		if [ $((now - last)) -ge "$HARD_NET" ]; then why="no healthy network since uptime ${last}s"; fi
+		;;
+	esac
+	if [ -e "$RET" ]; then
+		r=$(val "$RET" "$now")
+		[ "$r" = off ] && r=$now
+		if [ $((now - r)) -ge "$HARD_RET" ]; then why="eight-return.sh stalled (started at ${r}s)"; fi
+	fi
+	if [ -n "$why" ]; then
+		say "HARD LIMIT at uptime ${now}s: $why -> resetting the SoC"
+		echo b > /proc/sysrq-trigger
+		# still here? stop feeding: the watchdog resets the SoC within its timeout
+		while :; do sleep 60; done
+	fi
+	[ "$FEED" = 0 ] || printf 1 >&3
+	# children must not inherit the watchdog descriptor: when this shell is killed for the
+	# hand-over, the device has to be free at once
+	if [ "$FEED" = 1 ]; then sleep 5 3>&-; else sleep 5; fi
+done

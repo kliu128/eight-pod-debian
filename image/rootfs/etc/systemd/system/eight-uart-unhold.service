@@ -1,0 +1,11 @@
+[Unit]
+Description=Release a pod MCU UART whose transmitter is held by a stray XOFF
+ConditionPathExists=/sys/bus/platform/devices/11004000.serial
+
+[Service]
+ExecStart=/usr/local/sbin/uart-xon --watch 0x11003000 0x11004000
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

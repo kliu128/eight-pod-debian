@@ -1,0 +1,7 @@
+
+  Eight Pod - Debian running from RAM (nothing here is persistent).
+    eight-hold              show the dead-man timer
+    eight-hold <minutes>    re-arm it        eight-hold off   disable it
+    eight-return.sh ok      clean reboot back to the stock OS
+    systemctl stop net-health   before taking WiFi/Tailscale down on purpose
+

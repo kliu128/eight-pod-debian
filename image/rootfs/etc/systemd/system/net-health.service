@@ -1,0 +1,15 @@
+[Unit]
+Description=Eight Pod: network health (WiFi + default route + Tailscale) or return to stock
+After=eight-stage.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/eight-net-health
+Restart=on-failure
+RestartSec=5
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

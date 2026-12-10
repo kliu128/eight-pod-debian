@@ -1,0 +1,28 @@
+#!/bin/sh
+# eight-deadman: return to the stock OS when the deadline passes.
+# The deadline is an uptime (seconds since boot) in /run/eight-deadman.deadline,
+# or the word "off". eight-hold rewrites it. Default: DEADMAN_MIN minutes after boot.
+F=/run/eight-deadman.deadline
+DEADMAN_MIN=20
+[ -r /etc/eight-test.env ] && . /etc/eight-test.env
+case "$DEADMAN_MIN" in '' | *[!0-9]*) DEADMAN_MIN=20 ;; esac
+
+uptime_s() { cut -d. -f1 /proc/uptime; }
+
+if [ ! -s "$F" ]; then
+	echo $((DEADMAN_MIN * 60)) > "$F"
+	echo "eight-deadman: armed, returning to stock at uptime $((DEADMAN_MIN * 60))s unless held (eight-hold)"
+fi
+
+while :; do
+	d=$(cat "$F" 2> /dev/null)
+	case "$d" in
+	off) ;;
+	'' | *[!0-9]*) d=$((DEADMAN_MIN * 60)); echo "$d" > "$F" ;;
+	esac
+	if [ "$d" != off ] && [ "$(uptime_s)" -ge "$d" ]; then
+		echo "eight-deadman: deadline reached (uptime $(uptime_s)s >= ${d}s), returning to stock"
+		exec /usr/local/sbin/eight-return.sh timeout "deadline=${d}s"
+	fi
+	sleep 5
+done

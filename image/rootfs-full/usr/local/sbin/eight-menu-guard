@@ -1,0 +1,190 @@
+#!/bin/sh
+# eight-menu-guard [--hook <who>] [--check] [--no-arm]
+#
+# The box is reachable over WiFi only, and the WiFi driver (mt7663s) is built by DKMS for
+# each kernel. u-boot-update always makes the newest installed kernel the default entry of
+# /boot/extlinux/extlinux.conf, whether or not DKMS managed to build the module for it.
+#
+# This guard runs after u-boot-update (kernel postinst/postrm hooks zzz-eight-menu-guard,
+# and after DKMS in header_postinst.d) and rewrites the "default" line so that the default
+# entry is the NEWEST kernel in the menu that
+#   - exists (the file its "linux" line names),
+#   - has the module: /lib/modules/<release>/updates/dkms/<module>.ko* or modinfo finds it,
+#   - names an initrd that exists (EIGHT_REQUIRE_INITRD, /etc/default/eight-boot).
+# Kernels that fail the test stay in the menu, but not as the default. u-boot-update
+# rewrites the whole file every time it runs, so nothing here is sticky: a later run
+# promotes a kernel again as soon as its module is there.
+#
+# When the default entry becomes a different kernel a trial boot is armed
+# (eight-boot-trial arm, which writes the U-Boot environment through eight-fw-setenv).
+#
+#   --hook <who>   called from a package hook: say who, always exit 0
+#   --check        change nothing, only report
+#   --no-arm       record the default kernel without arming a trial (image build)
+# Exit status: 0 the default is the newest kernel in the menu; 3 the default is an older
+# kernel because newer ones failed the test; 1 no entry passes, or no menu.
+CONF=${EIGHT_EXTLINUX:-/boot/extlinux/extlinux.conf}
+STATE=/var/lib/eight-boot
+EIGHT_REQUIRED_MODULE=mt7663s
+EIGHT_REQUIRE_INITRD=yes
+[ -r /etc/default/eight-boot ] && . /etc/default/eight-boot
+MODULE=$EIGHT_REQUIRED_MODULE
+
+HOOK=
+CHECK=
+NOARM=
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--hook) HOOK=${2:-hook}; shift ;;
+	--check) CHECK=1 ;;
+	--no-arm) NOARM=1 ;;
+	*) echo "usage: eight-menu-guard [--hook <who>] [--check] [--no-arm]" >&2; exit 2 ;;
+	esac
+	shift
+done
+
+say() { echo "eight-menu-guard: $*"; }
+loud() { # stdin = message lines
+	echo
+	echo "########################################################################"
+	sed 's/^/# eight-menu-guard: /'
+	echo "########################################################################"
+	echo
+}
+finish() {
+	[ -n "$HOOK" ] && exit 0
+	exit "$1"
+}
+
+# paths in extlinux.conf are as U-Boot sees them: with /boot on its own partition
+# they lack the /boot prefix
+resolve() {
+	if [ -e "$1" ]; then echo "$1"; elif [ -e "/boot$1" ]; then echo "/boot$1"; else echo "$1"; fi
+}
+has_module() { # $1 = kernel release
+	ls "/lib/modules/$1/updates/dkms/$MODULE".ko* > /dev/null 2>&1 && return 0
+	_f=$(modinfo -k "$1" -F filename "$MODULE" 2> /dev/null) || return 1
+	[ -n "$_f" ] || return 1
+	[ "$_f" = "(builtin)" ] || [ -e "$_f" ]
+}
+
+[ -n "$HOOK" ] && say "called by $HOOK"
+if [ ! -s "$CONF" ]; then
+	say "no $CONF (u-boot-update has not run): nothing to guard"
+	finish 1
+fi
+
+# one line per menu entry, in menu order: label|linux|initrd|fdt   ("-" = not given)
+ENTRIES=$(awk '
+	function flush() { if (label != "") print label "|" linux "|" initrd "|" fdt }
+	$1 == "label" { flush(); label = $2; linux = "-"; initrd = "-"; fdt = "-"; next }
+	label != "" && ($1 == "linux" || $1 == "kernel") { linux = $2 }
+	label != "" && $1 == "initrd" { initrd = $2 }
+	label != "" && ($1 == "fdt" || $1 == "devicetree") { fdt = $2 }
+	END { flush() }
+' "$CONF")
+CUR=$(awk '$1 == "default" { print $2; exit }' "$CONF")
+
+WANT=
+WANT_REL=
+FIRST=
+FIRST_REL=
+SKIPPED=
+REPORT=
+OLDIFS=$IFS
+IFS='
+'
+for e in $ENTRIES; do
+	IFS='|'
+	# shellcheck disable=SC2086
+	set -- $e
+	IFS='
+'
+	label=$1 linux=$2 initrd=$3
+	b=${linux##*/}
+	rel=${b#*-}
+	why=
+	if [ "$linux" = - ] || [ ! -f "$(resolve "$linux")" ]; then
+		why="kernel file missing"
+	elif ! has_module "$rel"; then
+		why="NO $MODULE MODULE for it"
+	elif [ "$EIGHT_REQUIRE_INITRD" = yes ] && { [ "$initrd" = - ] || [ ! -f "$(resolve "$initrd")" ]; }; then
+		why="no initrd"
+	fi
+	[ -n "$FIRST" ] || { FIRST=$label; FIRST_REL=$rel; }
+	if [ -z "$why" ]; then
+		REPORT="$REPORT
+$label  $rel  ok"
+		[ -n "$WANT" ] || { WANT=$label; WANT_REL=$rel; }
+	else
+		REPORT="$REPORT
+$label  $rel  NOT BOOTABLE AS DEFAULT: $why"
+		[ -n "$WANT" ] || SKIPPED="$SKIPPED
+$label = $rel: $why"
+	fi
+done
+IFS=$OLDIFS
+
+if [ -z "$FIRST" ]; then
+	say "$CONF has no entries"
+	finish 1
+fi
+if [ -z "$WANT" ]; then
+	loud << MSG
+NO KERNEL IN THE BOOT MENU PASSES THE TEST
+(kernel file, $MODULE module, initrd):
+$(printf '%s\n' "$REPORT" | sed '/^$/d; s/^/    /')
+The default entry is left as it is ($CUR).
+A boot of it comes up WITHOUT WiFi. Fix DKMS first:
+    dkms status; dkms autoinstall -k <release>; eight-menu-guard
+MSG
+	finish 1
+fi
+
+if [ "$WANT" != "$FIRST" ]; then
+	loud << MSG
+KERNEL DEMOTED IN THE BOOT MENU
+$(printf '%s\n' "$SKIPPED" | sed '/^$/d; s/^/    /')
+It stays in the menu, but it is NOT the default entry.
+Default entry: $WANT = $WANT_REL (the newest kernel that has $MODULE).
+To fix: install the matching linux-headers and linux-source-6.12, then
+    dkms autoinstall -k $FIRST_REL && eight-menu-guard
+MSG
+fi
+
+if [ "$CUR" != "$WANT" ]; then
+	if [ -n "$CHECK" ]; then
+		say "CHECK: the default entry is $CUR but should be $WANT ($WANT_REL)"
+		finish 1
+	fi
+	sed "s/^default[[:space:]].*/default $WANT/" "$CONF" > "$CONF.eight-tmp" &&
+		grep -qx "default $WANT" "$CONF.eight-tmp" &&
+		sync "$CONF.eight-tmp" 2> /dev/null
+	if grep -qx "default $WANT" "$CONF.eight-tmp" 2> /dev/null && mv -f "$CONF.eight-tmp" "$CONF"; then
+		sync "$(dirname "$CONF")" 2> /dev/null
+		say "default entry changed: $CUR -> $WANT ($WANT_REL)"
+	else
+		rm -f "$CONF.eight-tmp"
+		say "ERROR: could not rewrite the default line of $CONF"
+		finish 1
+	fi
+fi
+say "default entry: $WANT = $WANT_REL ($MODULE ok$([ "$WANT" = "$FIRST" ] || echo "; newest in the menu is $FIRST_REL, demoted"))"
+
+# trial boot when the default kernel is a different one than last time
+if [ -z "$CHECK" ]; then
+	mkdir -p "$STATE"
+	prev=$(cat "$STATE/default-kernel" 2> /dev/null)
+	if [ "$prev" != "$WANT_REL" ]; then
+		echo "$WANT_REL" > "$STATE/default-kernel"
+		if [ -n "$NOARM" ]; then
+			say "default kernel recorded: $WANT_REL (no trial armed)"
+		else
+			say "default kernel changed: ${prev:-(none)} -> $WANT_REL"
+			/usr/local/sbin/eight-boot-trial arm "$WANT_REL" || say "ERROR: could not arm the trial boot"
+		fi
+	fi
+fi
+
+[ "$WANT" = "$FIRST" ] && finish 0
+finish 3

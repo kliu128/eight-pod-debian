@@ -1,0 +1,38 @@
+#!/bin/sh
+# eight-stock-mount [umount]
+# Mount the stock root file system and /persistent READ-ONLY (ext4 "ro,noload": no journal
+# replay, no writes) and put RAM overlays on top:  /stock/root  = stock rootfs_a + tmpfs
+#                                                  /stock/root/persistent = stock persist + tmpfs
+# Refuses to do anything unless every eMMC block device is read-only at the block layer.
+set -eu
+die() { echo "eight-stock-mount: $*" >&2; exit 1; }
+if [ "${1:-}" = umount ]; then
+	for m in /stock/root/persistent /stock/root /stock/persist-ro /stock/ro /stock/rw; do
+		mountpoint -q "$m" && umount -R "$m" || true
+	done
+	exit 0
+fi
+ls /dev/mmcblk0 > /dev/null 2>&1 || die "no /dev/mmcblk0 (this is the noemmc variant?)"
+for d in /dev/mmcblk0 /dev/mmcblk0p* /dev/mmcblk0boot*; do
+	[ -b "$d" ] || continue
+	[ "$(blockdev --getro "$d")" = 1 ] || die "$d is not read-only at the block layer"
+done
+[ "$(cat /sys/block/mmcblk0/force_ro)" = 1 ] || die "mmcblk0 force_ro is not set"
+part() { # $1 = partition label
+	for p in /sys/block/mmcblk0/mmcblk0p*; do
+		if [ "$(sed -n 's/^PARTNAME=//p' "$p/uevent")" = "$1" ]; then echo "/dev/$(basename "$p")"; return 0; fi
+	done
+	return 1
+}
+ROOT=$(part "${STOCK_ROOT_LABEL:-rootfs_a}") || die "no partition labelled ${STOCK_ROOT_LABEL:-rootfs_a}"
+PERS=$(part persist || part persistent || part userdata) || die "no persist partition (labels: $(sed -n 's/^PARTNAME=//p' /sys/block/mmcblk0/mmcblk0p*/uevent | tr '\n' ' '))"
+mkdir -p /stock/ro /stock/persist-ro /stock/rw /stock/root
+mountpoint -q /stock/root && die "already mounted"
+mount -t tmpfs -o "size=${STOCK_RW_SIZE:-1500M},mode=0755" tmpfs /stock/rw
+mkdir -p /stock/rw/root-up /stock/rw/root-work /stock/rw/pers-up /stock/rw/pers-work
+mount -t ext4 -o ro,noload,noatime "$ROOT" /stock/ro
+mount -t ext4 -o ro,noload,noatime "$PERS" /stock/persist-ro
+mount -t overlay -o lowerdir=/stock/ro,upperdir=/stock/rw/root-up,workdir=/stock/rw/root-work overlay /stock/root
+mount -t overlay -o lowerdir=/stock/persist-ro,upperdir=/stock/rw/pers-up,workdir=/stock/rw/pers-work overlay /stock/root/persistent
+echo "eight-stock-mount: $ROOT -> /stock/root, $PERS -> /stock/root/persistent (RAM overlays, eMMC read-only)"
+grep -E ' /stock/' /proc/mounts | cut -d' ' -f1-4 | cut -c1-110

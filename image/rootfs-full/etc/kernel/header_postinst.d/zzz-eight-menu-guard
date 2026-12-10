@@ -1,0 +1,8 @@
+#!/bin/sh
+# Eight Pod: runs after zz-u-boot-menu (u-boot-update) in /etc/kernel/postinst.d and
+# /etc/kernel/postrm.d, and after dkms-eight in /etc/kernel/header_postinst.d.
+# Makes the newest kernel that has the WiFi module the default boot menu entry and
+# arms a trial boot when that default changes. Never fails the kernel package.
+[ -x /usr/local/sbin/eight-menu-guard ] || exit 0
+/usr/local/sbin/eight-menu-guard --hook "$(basename "$(dirname "$0")") ${1:-}" >&2 || true
+exit 0

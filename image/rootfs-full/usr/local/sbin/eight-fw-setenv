@@ -1,0 +1,15 @@
+#!/bin/sh
+# eight-fw-setenv NAME [VALUE]
+#
+# The ONE place through which this system writes the U-Boot environment
+# (eight-boot-trial is the only caller).
+#
+# RAM image: a stub. Nothing here touches the flash. It only records what it was
+# asked to write, one call per line, in /run/eight-fw-setenv.log. The real fw_setenv
+# (u-boot-tools / libubootenv-tool) is not installed and is never called.
+#
+# Real install on the Debian slot: replace the last line by
+#     exec fw_setenv "$@"
+# once /etc/fw_env.config and the variable names in /etc/default/eight-boot have
+# been checked against the vendor environment.
+printf '%s\n' "$*" >> /run/eight-fw-setenv.log

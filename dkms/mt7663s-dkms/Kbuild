@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: ISC
+#
+# kbuild makefile for building the in-tree driver mt7663s
+# (drivers/net/wireless/mediatek/mt76/mt7615, CONFIG_MT7663S) out of tree.
+#
+# mt76/ and mt7663s-objs.mk do not ship with this package: dkms-pre-build.sh
+# creates them from the source of exactly the kernel being built for.
+# MT7663S_OBJS is that kernel's own "mt7663s-y := ..." list (sdio.o sdio_mcu.o).
+# The sources find their private headers through relative includes
+# ("mt7615.h", "../sdio.h", "../mt76_connac_mcu.h", ...), so the mt76/mt7615
+# directory layout is kept.
+
+include $(src)/mt7663s-objs.mk
+
+# Same line as in the kernel's mt7615/Makefile; the Makefile next to this file
+# passes CONFIG_MT7663S=m on the kbuild command line.
+obj-$(CONFIG_MT7663S) += mt7663s.o
+mt7663s-y := $(addprefix mt76/mt7615/,$(MT7663S_OBJS))
+
+# Everything else comes from the target kernel's configuration (autoconf.h in
+# linux-headers).  This is the one symbol CONFIG_MT7663S=m would add to it.
+ccflags-y += -DCONFIG_MT7663S_MODULE=1

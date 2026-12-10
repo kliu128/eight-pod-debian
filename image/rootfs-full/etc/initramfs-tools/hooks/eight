@@ -1,0 +1,28 @@
+#!/bin/sh
+# initramfs-tools hook (Eight Pod): what every initrd of this system needs on top of
+# Debian's defaults.
+#   mtk_wdt                 the hardware watchdog arrives armed (U-Boot, or a kexec from
+#                           eight-handover) with at most 31 s left; scripts/init-top/00-eight-wdt
+#                           loads the driver before anything else
+#   loop squashfs overlay   boot=eightram (scripts/eightram): root = /rootfs.squashfs from an
+#                           appended cpio plus a tmpfs overlay
+#   cp                      copies /eight-stage and /eight-root into that root (klibc has no cp)
+#   i6300esb softdog        test-only watchdog drivers for QEMU (eight.testwdt=), never loaded
+#                           on the device
+PREREQ=""
+prereqs()
+{
+	echo "$PREREQ"
+}
+case $1 in
+prereqs)
+	prereqs
+	exit 0
+	;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+manual_add_modules mtk_wdt loop squashfs overlay
+manual_add_modules i6300esb softdog
+copy_exec /usr/bin/cp /bin

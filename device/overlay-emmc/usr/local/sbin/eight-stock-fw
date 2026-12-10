@@ -1,0 +1,59 @@
+#!/bin/sh
+# eight-stock-fw apply|confirm|remove|status
+#
+# Mirror the stock OS's packet filter (/etc/iptables/iptables.rules and ip6tables.rules of the
+# stock root under /stock/root) on this system: its INPUT and OUTPUT rules go, in order, into
+# the chains stock-in and stock-out, which INPUT and OUTPUT then jump to. Tailscale's own
+# chains are left alone. "apply" arms a 3 minute rollback; "confirm" (run it from a NEW ssh
+# session, which proves the box is still reachable) cancels the rollback.
+R=/stock/root
+say() { echo "eight-stock-fw: $*"; }
+remove() {
+	for t in iptables ip6tables; do
+		$t -w -D INPUT -j stock-in 2> /dev/null
+		$t -w -D OUTPUT -j stock-out 2> /dev/null
+		$t -w -F stock-in 2> /dev/null; $t -w -X stock-in 2> /dev/null
+		$t -w -F stock-out 2> /dev/null; $t -w -X stock-out 2> /dev/null
+	done
+	rm -f /run/eight-stock-fw.applied
+}
+load() { # $1 = iptables|ip6tables, $2 = stock rules file
+	[ -s "$2" ] || { say "no $2"; return 1; }
+	{
+		echo '*filter'
+		echo ':stock-in - [0:0]'
+		echo ':stock-out - [0:0]'
+		awk '/^\*/ { t = $1 } t == "*filter" && /^-A (INPUT|OUTPUT) / { sub(/^-A INPUT /, "-A stock-in "); sub(/^-A OUTPUT /, "-A stock-out "); print }' "$2"
+		echo COMMIT
+	} > "/run/eight-stock-fw.$1"
+	"$1-restore" -w --noflush < "/run/eight-stock-fw.$1" || return 1
+	"$1" -w -A INPUT -j stock-in && "$1" -w -A OUTPUT -j stock-out
+}
+case "${1:-}" in
+apply)
+	remove
+	systemctl stop eight-stock-fw-rollback.timer 2> /dev/null
+	systemd-run --quiet --collect --unit=eight-stock-fw-rollback --on-active=180 /usr/local/sbin/eight-stock-fw remove \
+		|| { say "could not arm the rollback, nothing applied"; exit 1; }
+	if load iptables "$R/etc/iptables/iptables.rules" && load ip6tables "$R/etc/iptables/ip6tables.rules"; then
+		touch /run/eight-stock-fw.applied
+		say "applied: $(iptables -w -S stock-in | grep -c '^-A') + $(iptables -w -S stock-out | grep -c '^-A') IPv4 rules, $(ip6tables -w -S stock-in | grep -c '^-A') + $(ip6tables -w -S stock-out | grep -c '^-A') IPv6 rules; rollback in 180 s unless confirmed"
+	else
+		remove
+		systemctl stop eight-stock-fw-rollback.timer 2> /dev/null
+		say "failed, rules removed again"
+		exit 1
+	fi ;;
+confirm)
+	[ -e /run/eight-stock-fw.applied ] || { say "not applied"; exit 1; }
+	systemctl stop eight-stock-fw-rollback.timer 2> /dev/null
+	say "confirmed, rollback cancelled" ;;
+remove)
+	remove
+	say "removed" ;;
+status)
+	[ -e /run/eight-stock-fw.applied ] && iptables -w -C INPUT -j stock-in 2> /dev/null && iptables -w -C OUTPUT -j stock-out 2> /dev/null \
+		&& ip6tables -w -C INPUT -j stock-in 2> /dev/null && ip6tables -w -C OUTPUT -j stock-out 2> /dev/null || { say "not applied"; exit 1; }
+	say "applied (rollback timer: $(systemctl is-active eight-stock-fw-rollback.timer 2>&1))" ;;
+*) echo "usage: eight-stock-fw apply|confirm|remove|status" >&2; exit 1 ;;
+esac

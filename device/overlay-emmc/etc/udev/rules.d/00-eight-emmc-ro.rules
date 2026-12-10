@@ -1,0 +1,6 @@
+# Eight Pod RAM test (emmc variant): the eMMC is strictly read-only.
+# force_ro makes the whole disk (and with it every partition) read-only at the block layer;
+# blockdev --setro marks each partition as well. Nothing in this image mounts the eMMC by itself.
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="mmcblk[0-9]", TEST=="force_ro", ATTR{force_ro}="1"
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="mmcblk[0-9]boot[0-9]", TEST=="force_ro", ATTR{force_ro}="1"
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="mmcblk*", RUN+="/usr/sbin/blockdev --setro /dev/%k"

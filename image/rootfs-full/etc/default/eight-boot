@@ -1,0 +1,20 @@
+# /etc/default/eight-boot - the one place for the boot-menu guard and the U-Boot
+# trial/fallback settings (eight-menu-guard, eight-boot-trial).
+
+# Module a kernel must have before it may be the default menu entry.
+EIGHT_REQUIRED_MODULE="mt7663s"
+# The default entry must also name an initrd that exists.
+EIGHT_REQUIRE_INITRD="yes"
+
+# U-Boot environment of the vendor A/B scheme. Debian lives in slot b; the vendor
+# variables are named like current_slot, boot_a_success, boot_b_success,
+# retry_boot_a, retry_boot_b. Check them against "fw_printenv" on the real install
+# before /usr/local/sbin/eight-fw-setenv is made to write for real.
+EIGHT_SLOT="b"
+EIGHT_VAR_SUCCESS="boot_${EIGHT_SLOT}_success"
+EIGHT_VAR_RETRY="retry_boot_${EIGHT_SLOT}"
+# Boots U-Boot may try before it falls back to the vendor slot.
+EIGHT_RETRIES="3"
+# Value of the success variable for a trial / for a boot that proved healthy.
+EIGHT_SUCCESS_NO="0"
+EIGHT_SUCCESS_YES="1"

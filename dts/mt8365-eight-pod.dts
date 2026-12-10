@@ -1,0 +1,641 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Eight Sleep Pod hub -- MediaTek MT8365 (Genio 350), MT6357 PMIC,
+ * 4 GiB RAM, eMMC on MSDC0, MT7663 WiFi/BT on MSDC2 (SDIO).
+ *
+ * Board file for Debian trixie's 6.12 kernel (linux-source-6.12 6.12.117-1).
+ * Based on 6.12's mt8365-evk.dts and reconciled against the device tree and
+ * the GPIO/regulator state of the running vendor system (5.15.47-mtk,
+ * "MT8365 Pumpkin").  Only properties the 6.12 drivers understand are used.
+ *
+ * Intentionally NOT described (unused on the hub, or no 6.12 support):
+ * display/GPU, DSI/DPI/HDMI, touchscreen, ethernet, MSDC1 (SD slot), audio,
+ * PWM, matrix keypad, USB.  The vendor "ctrl-gpio" pin group (GPIO88..91) is
+ * never applied by the vendor kernel either (those pins sit in their reset
+ * MSDC1 function), so it is left out and the pins are not touched.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/pinctrl/mt8365-pinfunc.h>
+#include <dt-bindings/thermal/thermal.h>
+#include "mt8365.dtsi"
+#include "mt6357.dtsi"
+
+/ {
+	model = "Eight Sleep Pod hub (MT8365)";
+	compatible = "eightsleep,pod-hub", "mediatek,mt8365-evk", "mediatek,mt8365";
+
+	aliases {
+		i2c0 = &i2c0;
+		i2c1 = &i2c1;
+		i2c2 = &i2c2;
+		i2c3 = &i2c3;
+		mmc0 = &mmc0;
+		mmc2 = &mmc2;
+		serial0 = &uart0;
+		serial1 = &uart1;
+		serial2 = &uart2;
+	};
+
+	chosen {
+		stdout-path = "serial0:921600n8";
+	};
+
+	firmware {
+		optee {
+			compatible = "linaro,optee-tz";
+			method = "smc";
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-0 = <&pairing_btn_pins>;
+		pinctrl-names = "default";
+
+		key-pairing {
+			label = "Pairing";
+			gpios = <&pio 87 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;	/* 0x211, as vendor */
+		};
+	};
+
+	/*
+	 * 4 GiB at 0x40000000.  kexec hands this DTB over unmodified, so the
+	 * size must be exact here (no bootloader fixup).
+	 */
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0 0x40000000 0x1 0x00000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* 192 KiB reserved for ARM Trusted Firmware (BL31) */
+		bl31_secmon_reserved: secmon@43000000 {
+			no-map;
+			reg = <0 0x43000000 0 0x30000>;
+		};
+
+		/* 12 MiB reserved for OP-TEE (BL32) */
+		optee_reserved: optee@43200000 {
+			no-map;
+			reg = <0 0x43200000 0 0x00c00000>;
+		};
+
+		/*
+		 * RAM-test only: eight 2 MiB regions the kernel leaves alone.
+		 * eight-ramlog keeps a copy of the current logs in each of them.
+		 * They survive a SoC reset and are read back from a stock-kernel
+		 * kexec visit (device/ramfetch.sh).  Keep in sync with
+		 * image/src/ramlog.c and device/ram.py.
+		 */
+		eightram@58000000 { no-map; reg = <0 0x58000000 0 0x200000>; };
+		eightram@70000000 { no-map; reg = <0 0x70000000 0 0x200000>; };
+		eightram@90000000 { no-map; reg = <0 0x90000000 0 0x200000>; };
+		eightram@b0000000 { no-map; reg = <0 0xb0000000 0 0x200000>; };
+		eightram@d0000000 { no-map; reg = <0 0xd0000000 0 0x200000>; };
+		eightram@e8000000 { no-map; reg = <0 0xe8000000 0 0x200000>; };
+		eightram@110000000 { no-map; reg = <0x1 0x10000000 0 0x200000>; };
+		eightram@130000000 { no-map; reg = <0x1 0x30000000 0 0x200000>; };
+	};
+
+	/* Board NTC on SoC AUXADC channel 0 (as vendor "ntc@0") */
+	thermistor {
+		compatible = "murata,ncp03wf104";
+		io-channels = <&auxadc 0>;
+		pulldown-ohm = <0>;
+		pullup-ohm = <390000>;
+		pullup-uv = <1800000>;
+	};
+
+	thermal-zones {
+		cpu-thermal {
+			polling-delay = <1000>;
+			polling-delay-passive = <100>;
+			sustainable-power = <3000>;
+			thermal-sensors = <&thermal 0>;
+
+			trips {
+				cpu_threshold: trip-point0 {
+					temperature = <68000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_target: trip-point1 {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_crit: cpu-crit {
+					temperature = <115000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_target>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <100>;
+				};
+			};
+		};
+	};
+
+	/*
+	 * MT7663 SYSRSTB.  The vendor tree drives GPIO126 high from the mmc2
+	 * "state_uhs" pin state and never pulses it, so the chip survives a
+	 * kexec fully initialised.  Model it as a real reset so the chip is
+	 * held in reset from boot and released when the SDIO host powers up.
+	 */
+	wifi_pwrseq: wifi-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		pinctrl-0 = <&wifi_reset_pins>;
+		pinctrl-names = "default";
+		post-power-on-delay-ms = <200>;
+		reset-gpios = <&pio 126 GPIO_ACTIVE_LOW>;
+	};
+
+	/*
+	 * Not in 6.12's mt8365.dtsi (nor in mainline at the time of writing);
+	 * taken from the vendor tree and checked against the 6.12 drivers.
+	 */
+	soc {
+		auxadc: adc@11001000 {
+			compatible = "mediatek,mt8365-auxadc", "mediatek,mt8173-auxadc";
+			reg = <0 0x11001000 0 0x1000>;
+			clocks = <&infracfg CLK_IFR_AUXADC>;
+			clock-names = "main";
+			#io-channel-cells = <1>;
+		};
+
+		thermal: thermal@1100b000 {
+			compatible = "mediatek,mt8365-thermal";
+			reg = <0 0x1100b000 0 0x1000>;
+			interrupts = <GIC_SPI 22 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&infracfg CLK_IFR_THERM>, <&infracfg CLK_IFR_AUXADC>;
+			clock-names = "therm", "auxadc";
+			mediatek,auxadc = <&auxadc>;
+			mediatek,apmixedsys = <&apmixedsys>;
+			nvmem-cells = <&thermal_calibration>;
+			nvmem-cell-names = "calibration-data";
+			#thermal-sensor-cells = <1>;
+		};
+
+		efuse: efuse@11c50000 {
+			compatible = "mediatek,mt8365-efuse", "mediatek,efuse";
+			reg = <0 0x11c50000 0 0x1000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			thermal_calibration: calib@180 {
+				reg = <0x180 0xc>;
+			};
+		};
+	};
+};
+
+/* Unused: the vendor UARTs run without DMA, mirror that. */
+&apdma {
+	status = "disabled";
+};
+
+/*
+ * Multimedia plumbing with no user on the hub (no display, camera, codec,
+ * GPU or APU): the SoC power-domain controller, the M4U, SMI and the
+ * multimedia clock controllers.  mt8365.dtsi enables all of them.  Nothing
+ * the hub needs sits in a power domain, so leave the domains exactly as the
+ * previous boot stage left them instead of having the kernel power every one
+ * of them on at probe, and keep these (modular) drivers out of the boot path.
+ */
+&apu {
+	status = "disabled";
+};
+
+&camsys {
+	status = "disabled";
+};
+
+&iommu {
+	status = "disabled";
+};
+
+&larb0 {
+	status = "disabled";
+};
+
+&larb1 {
+	status = "disabled";
+};
+
+&larb2 {
+	status = "disabled";
+};
+
+&larb3 {
+	status = "disabled";
+};
+
+&mmsys {
+	status = "disabled";
+};
+
+&smi_common {
+	status = "disabled";
+};
+
+&spm {
+	status = "disabled";
+};
+
+&vdecsys {
+	status = "disabled";
+};
+
+&vencsys {
+	status = "disabled";
+};
+
+&cpu0 {
+	proc-supply = <&mt6357_vproc_reg>;
+	sram-supply = <&mt6357_vsram_proc_reg>;
+};
+
+&cpu1 {
+	proc-supply = <&mt6357_vproc_reg>;
+	sram-supply = <&mt6357_vsram_proc_reg>;
+};
+
+&cpu2 {
+	proc-supply = <&mt6357_vproc_reg>;
+	sram-supply = <&mt6357_vsram_proc_reg>;
+};
+
+&cpu3 {
+	proc-supply = <&mt6357_vproc_reg>;
+	sram-supply = <&mt6357_vsram_proc_reg>;
+};
+
+&i2c0 {
+	clock-frequency = <100000>;
+	pinctrl-0 = <&i2c0_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&i2c1 {
+	clock-frequency = <100000>;
+	pinctrl-0 = <&i2c1_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&i2c2 {
+	clock-frequency = <100000>;
+	pinctrl-0 = <&i2c2_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&i2c3 {
+	clock-frequency = <100000>;
+	pinctrl-0 = <&i2c3_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+/* eMMC -- identical to mt8365-evk and to the vendor tree */
+&mmc0 {
+	assigned-clock-parents = <&topckgen CLK_TOP_MSDCPLL>;
+	assigned-clocks = <&topckgen CLK_TOP_MSDC50_0_SEL>;
+	bus-width = <8>;
+	cap-mmc-highspeed;
+	cap-mmc-hw-reset;
+	hs400-ds-delay = <0x12012>;
+	max-frequency = <200000000>;
+	mmc-hs200-1_8v;
+	mmc-hs400-1_8v;
+	no-sd;
+	no-sdio;
+	non-removable;
+	pinctrl-0 = <&mmc0_default_pins>;
+	pinctrl-1 = <&mmc0_uhs_pins>;
+	pinctrl-names = "default", "state_uhs";
+	vmmc-supply = <&mt6357_vemc_reg>;
+	vqmmc-supply = <&mt6357_vio18_reg>;
+	status = "okay";
+};
+
+/*
+ * MT7663 on SDIO: function 1 = WiFi (037a:7603, mt7663s),
+ * function 2 = Bluetooth (037a:7663, btmtksdio).
+ *
+ * Vendor properties with no 6.12 equivalent are dropped:
+ * "mediatek,disable-single-burst" (not parsed by mtk-sd),
+ * "enable-sdio-wakeup" (would need the "sdio_wakeup" eint + "state_eint"),
+ * "hs400-ds-delay" (eMMC-only, meaningless for SDIO).
+ */
+&mmc2 {
+	assigned-clock-parents = <&topckgen CLK_TOP_MSDCPLL>;
+	assigned-clocks = <&topckgen CLK_TOP_MSDC50_2_SEL>;
+	bus-width = <4>;
+	cap-sd-highspeed;
+	cap-sdio-irq;
+	keep-power-in-suspend;
+	max-frequency = <200000000>;
+	mmc-pwrseq = <&wifi_pwrseq>;
+	non-removable;
+	pinctrl-0 = <&mmc2_default_pins>;
+	pinctrl-1 = <&mmc2_uhs_pins>;
+	pinctrl-names = "default", "state_uhs";
+	sd-uhs-sdr25;
+	sd-uhs-sdr50;
+	sd-uhs-sdr104;
+	vmmc-supply = <&mt6357_vemc_reg>;
+	vqmmc-supply = <&mt6357_vio18_reg>;
+	status = "okay";
+};
+
+&mt6357_pmic {
+	interrupts-extended = <&pio 145 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-controller;
+	#interrupt-cells = <2>;
+
+	/*
+	 * As in the vendor tree: 6.12's rtc-mt6397 has no "mt6357-rtc" match,
+	 * the MT6358 fallback is what makes the RTC bind.
+	 */
+	rtc {
+		compatible = "mediatek,mt6357-rtc", "mediatek,mt6358-rtc";
+	};
+};
+
+/*
+ * Regulators: mt6357.dtsi already keeps vproc, vcore, vs1, vsram-others,
+ * vsram-proc, vio18 and vemc always-on.  The vendor tree additionally keeps
+ * vrf12, vcn18 and vmc (pinned to 1.8 V; it powers the MSDC1 pad group that
+ * carries the pairing button, GPIO87) on.  No regulator is boot-on there.
+ */
+&mt6357_vcn18_reg {
+	regulator-always-on;
+};
+
+&mt6357_vmc_reg {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+	regulator-always-on;
+};
+
+&mt6357_vrf12_reg {
+	regulator-always-on;
+};
+
+/*
+ * On in the vendor system (held by its USB drivers).  USB is not described
+ * here, so pin it on instead of letting the regulator core switch off a rail
+ * whose board-level load is unknown.
+ */
+&mt6357_vusb33_reg {
+	regulator-always-on;
+};
+
+&pio {
+	i2c0_pins: i2c0-pins {
+		pins {
+			pinmux = <MT8365_PIN_57_SDA0__FUNC_SDA0_0>,
+				 <MT8365_PIN_58_SCL0__FUNC_SCL0_0>;
+			bias-pull-up;
+		};
+	};
+
+	i2c1_pins: i2c1-pins {
+		pins {
+			pinmux = <MT8365_PIN_59_SDA1__FUNC_SDA1_0>,
+				 <MT8365_PIN_60_SCL1__FUNC_SCL1_0>;
+			bias-pull-up;
+		};
+	};
+
+	i2c2_pins: i2c2-pins {
+		pins {
+			pinmux = <MT8365_PIN_61_SDA2__FUNC_SDA2_0>,
+				 <MT8365_PIN_62_SCL2__FUNC_SCL2_0>;
+			bias-pull-up;
+		};
+	};
+
+	i2c3_pins: i2c3-pins {
+		pins {
+			pinmux = <MT8365_PIN_63_SDA3__FUNC_SDA3_0>,
+				 <MT8365_PIN_64_SCL3__FUNC_SCL3_0>;
+			bias-pull-up;
+		};
+	};
+
+	mmc0_default_pins: mmc0-default-pins {
+		clk-pins {
+			pinmux = <MT8365_PIN_99_MSDC0_CLK__FUNC_MSDC0_CLK>;
+			bias-pull-down;
+		};
+
+		cmd-dat-pins {
+			pinmux = <MT8365_PIN_103_MSDC0_DAT0__FUNC_MSDC0_DAT0>,
+				 <MT8365_PIN_102_MSDC0_DAT1__FUNC_MSDC0_DAT1>,
+				 <MT8365_PIN_101_MSDC0_DAT2__FUNC_MSDC0_DAT2>,
+				 <MT8365_PIN_100_MSDC0_DAT3__FUNC_MSDC0_DAT3>,
+				 <MT8365_PIN_96_MSDC0_DAT4__FUNC_MSDC0_DAT4>,
+				 <MT8365_PIN_95_MSDC0_DAT5__FUNC_MSDC0_DAT5>,
+				 <MT8365_PIN_94_MSDC0_DAT6__FUNC_MSDC0_DAT6>,
+				 <MT8365_PIN_93_MSDC0_DAT7__FUNC_MSDC0_DAT7>,
+				 <MT8365_PIN_98_MSDC0_CMD__FUNC_MSDC0_CMD>;
+			input-enable;
+			bias-pull-up;
+		};
+
+		rst-pins {
+			pinmux = <MT8365_PIN_97_MSDC0_RSTB__FUNC_MSDC0_RSTB>;
+			bias-pull-up;
+		};
+	};
+
+	mmc0_uhs_pins: mmc0-uhs-pins {
+		clk-pins {
+			pinmux = <MT8365_PIN_99_MSDC0_CLK__FUNC_MSDC0_CLK>;
+			drive-strength = <MTK_DRIVE_10mA>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+
+		cmd-dat-pins {
+			pinmux = <MT8365_PIN_103_MSDC0_DAT0__FUNC_MSDC0_DAT0>,
+				 <MT8365_PIN_102_MSDC0_DAT1__FUNC_MSDC0_DAT1>,
+				 <MT8365_PIN_101_MSDC0_DAT2__FUNC_MSDC0_DAT2>,
+				 <MT8365_PIN_100_MSDC0_DAT3__FUNC_MSDC0_DAT3>,
+				 <MT8365_PIN_96_MSDC0_DAT4__FUNC_MSDC0_DAT4>,
+				 <MT8365_PIN_95_MSDC0_DAT5__FUNC_MSDC0_DAT5>,
+				 <MT8365_PIN_94_MSDC0_DAT6__FUNC_MSDC0_DAT6>,
+				 <MT8365_PIN_93_MSDC0_DAT7__FUNC_MSDC0_DAT7>,
+				 <MT8365_PIN_98_MSDC0_CMD__FUNC_MSDC0_CMD>;
+			input-enable;
+			drive-strength = <MTK_DRIVE_10mA>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+
+		ds-pins {
+			pinmux = <MT8365_PIN_104_MSDC0_DSL__FUNC_MSDC0_DSL>;
+			drive-strength = <MTK_DRIVE_10mA>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+
+		rst-pins {
+			pinmux = <MT8365_PIN_97_MSDC0_RSTB__FUNC_MSDC0_RSTB>;
+			drive-strength = <MTK_DRIVE_10mA>;
+			bias-pull-up;
+		};
+	};
+
+	mmc2_default_pins: mmc2-default-pins {
+		clk-pins {
+			pinmux = <MT8365_PIN_81_MSDC2_CLK__FUNC_MSDC2_CLK>;
+			drive-strength = <MTK_DRIVE_4mA>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+
+		cmd-dat-pins {
+			pinmux = <MT8365_PIN_82_MSDC2_DAT0__FUNC_MSDC2_DAT0>,
+				 <MT8365_PIN_83_MSDC2_DAT1__FUNC_MSDC2_DAT1>,
+				 <MT8365_PIN_84_MSDC2_DAT2__FUNC_MSDC2_DAT2>,
+				 <MT8365_PIN_85_MSDC2_DAT3__FUNC_MSDC2_DAT3>,
+				 <MT8365_PIN_80_MSDC2_CMD__FUNC_MSDC2_CMD>;
+			input-enable;
+			drive-strength = <MTK_DRIVE_4mA>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+
+		/*
+		 * Vendor "pins_sysrstb_en" of the default state: GPIO74 is
+		 * driven low and stays low.  Purpose unknown; kept as is.
+		 */
+		gpio74-pins {
+			pinmux = <MT8365_PIN_74_CMDAT6__FUNC_GPIO74>;
+			output-low;
+		};
+	};
+
+	mmc2_uhs_pins: mmc2-uhs-pins {
+		clk-pins {
+			pinmux = <MT8365_PIN_81_MSDC2_CLK__FUNC_MSDC2_CLK>;
+			drive-strength = <MTK_DRIVE_8mA>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+
+		cmd-dat-pins {
+			pinmux = <MT8365_PIN_82_MSDC2_DAT0__FUNC_MSDC2_DAT0>,
+				 <MT8365_PIN_83_MSDC2_DAT1__FUNC_MSDC2_DAT1>,
+				 <MT8365_PIN_84_MSDC2_DAT2__FUNC_MSDC2_DAT2>,
+				 <MT8365_PIN_85_MSDC2_DAT3__FUNC_MSDC2_DAT3>,
+				 <MT8365_PIN_80_MSDC2_CMD__FUNC_MSDC2_CMD>;
+			input-enable;
+			drive-strength = <MTK_DRIVE_8mA>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+
+		ds-pins {
+			pinmux = <MT8365_PIN_86_MSDC2_DSL__FUNC_MSDC2_DSL>;
+			drive-strength = <MTK_DRIVE_8mA>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+
+		/*
+		 * The vendor state also sets GPIO126 output-high here; that
+		 * line is owned by wifi_pwrseq instead.
+		 */
+	};
+
+	pairing_btn_pins: pairing-btn-pins {
+		pins {
+			pinmux = <MT8365_PIN_87_MSDC1_CMD__FUNC_GPIO87>;
+			input-enable;
+			bias-disable;
+		};
+	};
+
+	uart0_pins: uart0-pins {
+		pins {
+			pinmux = <MT8365_PIN_35_URXD0__FUNC_URXD0>,
+				 <MT8365_PIN_36_UTXD0__FUNC_UTXD0>;
+		};
+	};
+
+	uart1_pins: uart1-pins {
+		pins {
+			pinmux = <MT8365_PIN_37_URXD1__FUNC_URXD1>,
+				 <MT8365_PIN_38_UTXD1__FUNC_UTXD1>;
+		};
+	};
+
+	uart2_pins: uart2-pins {
+		pins {
+			pinmux = <MT8365_PIN_39_URXD2__FUNC_URXD2>,
+				 <MT8365_PIN_40_UTXD2__FUNC_UTXD2>;
+		};
+	};
+
+	/* Mux only: the level is driven by the pwrseq's reset-gpios. */
+	wifi_reset_pins: wifi-reset-pins {
+		pins {
+			pinmux = <MT8365_PIN_126_DMIC3_CLK__FUNC_GPIO126>;
+		};
+	};
+};
+
+/* Enabled by default in mt8365.dtsi; nothing is wired to it on the hub. */
+&pwm {
+	status = "disabled";
+};
+
+/* USB is not described (see top of file), so its PHY has no consumer. */
+&u3phy {
+	status = "disabled";
+};
+
+&uart0 {
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	pinctrl-0 = <&uart0_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&uart1 {
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	pinctrl-0 = <&uart1_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&uart2 {
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	pinctrl-0 = <&uart2_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+/* mediatek,mt8365-wdt is enabled by default in mt8365.dtsi; be explicit. */
+&watchdog {
+	status = "okay";
+};

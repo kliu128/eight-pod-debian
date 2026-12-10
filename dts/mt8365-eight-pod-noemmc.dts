@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Eight Sleep Pod hub, RAM-only test variant: identical to
+ * mt8365-eight-pod.dts except that the eMMC host (MSDC0) is disabled, so the
+ * kernel cannot see -- let alone write -- the on-board flash.
+ *
+ * vemc/vio18 stay always-on (mt6357.dtsi), i.e. the eMMC stays powered exactly
+ * as before; it is simply never probed.
+ */
+
+#include "mt8365-eight-pod.dts"
+
+&mmc0 {
+	status = "disabled";
+};

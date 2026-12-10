@@ -1,0 +1,7 @@
+# Base trixie only (the kernel comes from here). Rename the .disabled file next
+# to this one to pull point-release and security updates for the upgrade drill.
+Types: deb
+URIs: http://deb.debian.org/debian
+Suites: trixie
+Components: main non-free-firmware
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg

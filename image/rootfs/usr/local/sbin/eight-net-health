@@ -1,0 +1,92 @@
+#!/bin/sh
+# eight-net-health: Tailscale over WiFi is the only way into this box.
+# Require, per HEALTH_REQUIRE (default "wifi route reach tailscale"):
+#   wifi       a wireless interface that is associated
+#   route      an IPv4 default route
+#   reach      the default gateway answers (any ICMP reply, or at least ARP): the three others only look
+#              at state, and that stayed "associated / Running" for hours on the hub while an
+#              interrupt storm kept every WiFi interrupt from being served
+#   tailscale  tailscaled BackendState == Running
+# If the requirements have not all been met for HEALTH_MIN minutes in a row
+# (counted from boot at first), return to the stock OS. Every probe runs under a
+# timeout (a stuck driver can block iw/ip for ever); eight-wdt-guard resets the SoC
+# if /run/eight-net-ok is not refreshed for HEALTH_MIN*60+150 s, whatever happens here.
+HEALTH_MIN=5
+HEALTH_REQUIRE="wifi route reach tailscale"
+[ -r /etc/eight-test.env ] && . /etc/eight-test.env
+case "$HEALTH_MIN" in '' | *[!0-9]*) HEALTH_MIN=5 ;; esac
+HEALTH_REQUIRE=$(echo "$HEALTH_REQUIRE" | tr ',' ' ')
+LIMIT=$((HEALTH_MIN * 60))
+TS=/opt/tailscale/tailscale
+
+uptime_s() { cut -d. -f1 /proc/uptime; }
+
+check() {
+	why=""
+	for r in $HEALTH_REQUIRE; do
+		case "$r" in
+		wifi)
+			w=0
+			for i in $(timeout -k 2 8 iw dev 2> /dev/null | awk '$1 == "Interface" { print $2 }'); do
+				timeout -k 2 8 iw dev "$i" link 2> /dev/null | grep -q '^Connected to' && w=1
+			done
+			[ $w = 1 ] || why="$why wifi=down"
+			;;
+		route)
+			timeout -k 2 8 ip -4 route show default 2> /dev/null | grep -q . || why="$why route=none"
+			;;
+		reach)
+			set -- $(timeout -k 2 8 ip -4 route show default 2> /dev/null | awk '{ for (i = 1; i < NF; i++) { if ($i == "via") g = $(i + 1); if ($i == "dev") d = $(i + 1) } } END { print g, d }')
+			ok=0
+			if [ -n "$1" ] && [ -n "$2" ]; then
+				# an echo reply, or an ICMP error sent by the gateway itself (the hub's own router
+				# answers pings with "port unreachable"): either one is a frame that came back
+				out=$(timeout -k 2 6 ping -n -c 1 -W 2 -I "$2" "$1" 2> /dev/null)
+				case "$out" in *" bytes from $1:"* | *"From $1 icmp_seq"*) ok=1 ;; esac
+				if [ $ok = 0 ]; then
+					# no ICMP at all (filtered on the way out or in): an ARP entry that is confirmed,
+					# or is being confirmed after the packet just sent, still shows the path
+					sleep 1
+					timeout -k 2 4 ip -4 neigh show "$1" dev "$2" 2> /dev/null | grep -Eq 'REACHABLE|DELAY|PROBE' && ok=1
+				fi
+			fi
+			[ $ok = 1 ] || why="$why reach=${1:-nogateway}"
+			;;
+		tailscale)
+			st=$(timeout -k 2 8 "$TS" status --json 2> /dev/null | tr -d ' \n\t' | grep -o '"BackendState":"[^"]*"' | head -n 1 | cut -d'"' -f4)
+			[ "$st" = Running ] || why="$why tailscale=${st:-unreachable}"
+			;;
+		none) ;;
+		*) why="$why unknown-requirement=$r" ;;
+		esac
+	done
+	[ -z "$why" ]
+}
+
+last_ok=0
+state=init
+echo "eight-net-health: require [$HEALTH_REQUIRE], limit ${LIMIT}s"
+while :; do
+	now=$(uptime_s)
+	if check; then
+		if [ "$state" != ok ]; then
+			echo "eight-net-health: healthy at uptime ${now}s"
+			state=ok
+		fi
+		last_ok=$now
+		# heartbeat for eight-wdt-guard (uptime of the last healthy check)
+		echo "$now" > /run/eight-net-ok.tmp && mv /run/eight-net-ok.tmp /run/eight-net-ok
+	else
+		if [ "$state" = ok ]; then
+			echo "eight-net-health: lost:$why"
+			state=lost
+		fi
+		if [ $((now - last_ok)) -ge "$LIMIT" ]; then
+			reason=nonet
+			[ "$state" = lost ] && reason=netlost
+			echo "eight-net-health: unhealthy for $((now - last_ok))s:$why -> returning to stock ($reason)"
+			exec /usr/local/sbin/eight-return.sh "$reason" "$(echo "$why" | tr ' ' ',')"
+		fi
+	fi
+	sleep 5
+done

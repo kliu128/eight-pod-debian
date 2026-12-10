@@ -1,0 +1,8 @@
+#!/bin/sh
+# Start the tailscaled staged from the stock OS. PORT and FLAGS come from
+# /etc/default/tailscaled when the stock file was staged alongside.
+exec /opt/tailscale/tailscaled \
+	--statedir=/var/lib/tailscale \
+	--state=/var/lib/tailscale/tailscaled.state \
+	--socket=/run/tailscale/tailscaled.sock \
+	--port="${PORT:-41641}" ${FLAGS:-}

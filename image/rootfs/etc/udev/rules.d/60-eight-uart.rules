@@ -1,0 +1,6 @@
+# Eight Pod: the 8250_mtk driver numbers the UARTs in the order they probe, which depends on
+# when their clocks appear (seen once on the hub: 11003000 became ttyS0). These names follow the
+# hardware instead: ttyEight0 = debug console header, ttyEight1/2 = the two MCU links.
+SUBSYSTEM=="tty", KERNEL=="ttyS*", KERNELS=="11002000.serial", SYMLINK+="ttyEight0"
+SUBSYSTEM=="tty", KERNEL=="ttyS*", KERNELS=="11003000.serial", SYMLINK+="ttyEight1"
+SUBSYSTEM=="tty", KERNEL=="ttyS*", KERNELS=="11004000.serial", SYMLINK+="ttyEight2"

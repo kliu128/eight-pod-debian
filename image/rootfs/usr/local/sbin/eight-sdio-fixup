@@ -1,0 +1,58 @@
+#!/bin/sh
+# eight-sdio-fixup: turn off "single burst" DMA on the MT8365 SDIO host (msdc2), then load the
+# MT7663 WiFi and Bluetooth drivers.
+#
+# MSDC_PATCH_BIT1 (host base + 0xb4) bit 16 selects single-burst DMA. The vendor kernel runs this
+# host with the bit clear; mainline does the same from 6.16 on (it reads the AXI length field).
+# Debian's 6.12 sets it, and the first byte-mode write of the Bluetooth function then never
+# completes and takes the whole card down, WiFi included. On a kernel that already clears the bit
+# this script changes nothing and only loads the drivers.
+#
+# The driver saves and restores the register across runtime suspend, so one write lasts until the
+# host is re-probed or the card is power-cycled. Needs iomem=relaxed (the region is claimed).
+DEV=/sys/bus/platform/devices/11250000.mmc
+REG=$((0x11250000 + 0xb4))
+BIT=$((1 << 16))
+log() {
+	echo "eight-sdio-fixup: $*"
+	echo "eight-sdio-fixup: $*" > /dev/kmsg 2> /dev/null
+}
+i=0
+while [ ! -e /sys/bus/sdio/devices/mmc2:0001:1 ]; do
+	i=$((i + 1))
+	if [ "$i" -gt 300 ]; then
+		log "no SDIO card on mmc2 after 60 s; drivers not loaded"
+		exit 1
+	fi
+	sleep 0.2
+done
+# keep the host clocked while its register is read and written
+echo on > "$DEV/power/control"
+sleep 0.2
+if v=$(/usr/local/sbin/mmio32 "$REG" 2>&1); then
+	if [ $((v & BIT)) -ne 0 ]; then
+		n=$(printf '0x%08x' $((v & ~BIT)))
+		r=$(/usr/local/sbin/mmio32 "$REG" "$n" 2>&1)
+		log "MSDC_PATCH_BIT1 $v -> $r (single burst off)"
+	else
+		log "MSDC_PATCH_BIT1 $v: single burst already off"
+	fi
+else
+	log "cannot read MSDC_PATCH_BIT1: $v"
+fi
+echo auto > "$DEV/power/control"
+modprobe mt7663s || log "modprobe mt7663s failed"
+# give the WiFi function time to start its firmware before the Bluetooth function is touched
+i=0
+while [ "$i" -lt 75 ]; do
+	s=$(nmcli -t -f DEVICE,STATE device 2> /dev/null | sed -n 's/^wlan0://p')
+	case "$s" in '' | unavailable | unmanaged) ;; *) break ;; esac
+	i=$((i + 1))
+	sleep 0.2
+done
+log "wlan0: ${s:-absent} after $((i / 5)) s"
+if [ "${1:-}" = nobt ] || [ -e /run/eight-sdio-nobt ]; then
+	log "Bluetooth driver not loaded (asked not to)"
+	exit 0
+fi
+modprobe btmtksdio || log "modprobe btmtksdio failed"

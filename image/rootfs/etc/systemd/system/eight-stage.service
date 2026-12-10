@@ -1,0 +1,14 @@
+[Unit]
+Description=Eight Pod: consume /eight-stage (credentials and config appended to the initramfs)
+DefaultDependencies=no
+After=local-fs.target systemd-tmpfiles-setup.service
+Before=sysinit.target network-pre.target NetworkManager.service ssh.service tailscaled.service deadman.service net-health.service eight-wdt-guard.service eight-stage-post.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/eight-stage
+
+[Install]
+WantedBy=sysinit.target

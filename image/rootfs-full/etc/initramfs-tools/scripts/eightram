@@ -1,0 +1,110 @@
+# Eight Pod: initramfs-tools boot method "eightram" (kernel command line: boot=eightram).
+#
+# /init of Debian's own initrd sources this file after scripts/local and scripts/nfs
+# and calls mountroot(). The root file system travels in RAM: eight-kexec-menu appends
+# an uncompressed cpio holding /rootfs.squashfs (a copy of the then running system) to
+# initrd.img-<version>. Mount it read-only through a loop device, put a tmpfs overlay
+# on top and hand that to systemd - the same layout /init of the first-stage image
+# builds.
+#
+# Kernel command line:
+#   eight.rwsize=<tmpfs size>   size limit of the writable overlay (default 3G)
+#
+# Optional, from one more appended cpio (eight-kexec-menu --stage, tests):
+#   /eight-stage   moved into the new root for eight-stage.service
+#   /eight-root    copied over the new root
+#
+# Any failure: say why, then reboot. On the device that is a cold boot into the stock
+# OS, and if even the reboot fails the hardware watchdog does it.
+
+eightram_say()
+{
+	echo "eight-initrd: $*"
+	echo "eight-initrd: $*" > /dev/kmsg 2> /dev/null || true
+}
+
+eightram_die()
+{
+	eightram_say "FATAL: $*"
+	eightram_say "rebooting in 5 s"
+	sleep 5
+	reboot -f
+	sleep 10
+	echo b > /proc/sysrq-trigger
+	while :; do sleep 60; done
+}
+
+mount_top()
+{
+	:
+}
+
+mount_premount()
+{
+	:
+}
+
+mount_bottom()
+{
+	:
+}
+
+mountroot()
+{
+	eightram_rwsize=3G
+	# shellcheck disable=SC2013
+	for eightram_x in $(cat /proc/cmdline); do
+		case $eightram_x in
+		eight.rwsize=*) eightram_rwsize=${eightram_x#eight.rwsize=} ;;
+		esac
+	done
+
+	[ -f /rootfs.squashfs ] || eightram_die "no /rootfs.squashfs in the initramfs (boot=eightram needs the cpio eight-kexec-menu appends)"
+
+	for eightram_x in loop squashfs overlay; do
+		/sbin/modprobe -q "$eightram_x" || eightram_say "modprobe $eightram_x failed"
+	done
+	eightram_i=0
+	while [ ! -b /dev/loop0 ]; do
+		eightram_i=$((eightram_i + 1))
+		[ "$eightram_i" -le 10 ] || eightram_die "no /dev/loop0"
+		sleep 1
+	done
+
+	# Mount points directly in /: run-init refuses to wipe the initramfs ("Directory not
+	# empty") when a mount point sits below another directory of it.
+	mkdir -p /eightram-ro /eightram-rw
+	losetup /dev/loop0 /rootfs.squashfs || eightram_die "losetup /rootfs.squashfs failed"
+	mount -t squashfs -o ro /dev/loop0 /eightram-ro || eightram_die "cannot mount rootfs.squashfs (truncated? see 'Initramfs unpacking failed' above)"
+	mount -t tmpfs -o "size=${eightram_rwsize},mode=0755" tmpfs /eightram-rw || eightram_die "cannot mount the overlay tmpfs"
+	mkdir -p /eightram-rw/upper /eightram-rw/work
+	# shellcheck disable=SC2154
+	mount -t overlay -o lowerdir=/eightram-ro,upperdir=/eightram-rw/upper,workdir=/eightram-rw/work overlay "${rootmnt}" ||
+		eightram_die "cannot mount the overlay root"
+	[ -x "${rootmnt}/sbin/init" ] || [ -L "${rootmnt}/sbin/init" ] || eightram_die "no /sbin/init in the root file system"
+	eightram_say "root: /rootfs.squashfs (loop0) + tmpfs overlay (size ${eightram_rwsize})"
+
+	if [ -d /eight-stage ]; then
+		mkdir -p "${rootmnt}/eight-stage"
+		if cp -a /eight-stage/. "${rootmnt}/eight-stage/"; then
+			eightram_say "moved /eight-stage into the root file system"
+		else
+			eightram_say "WARNING: copying /eight-stage failed"
+		fi
+	else
+		eightram_say "no /eight-stage in the initramfs"
+	fi
+	if [ -d /eight-root ]; then
+		if cp -a /eight-root/. "${rootmnt}/"; then
+			eightram_say "applied the /eight-root overlay"
+		else
+			eightram_say "WARNING: applying /eight-root failed"
+		fi
+	fi
+	# run-init opens /dev/console and gives up without one ("No init found")
+	if (: < /dev/console) 2> /dev/null; then
+		eightram_say "console: $(cat /sys/class/tty/console/active 2> /dev/null)"
+	else
+		eightram_say "WARNING: /dev/console cannot be opened (no console driver is registered); initramfs-tools will not start init"
+	fi
+}

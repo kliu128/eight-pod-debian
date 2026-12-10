@@ -1,0 +1,167 @@
+#!/bin/sh
+# eight-stock-run start|stop|status
+#
+# Run the pod software of the stock OS on the Debian kernel: nats-server, Capybara,
+# frankenfirmware, free-sleep and free-sleep-stream, straight from the stock root file system
+# that eight-stock-mount put under /stock/root (eMMC read-only, every write lands in RAM).
+# Each one is a transient systemd unit named stock-<name>, chrooted into /stock/root, started
+# with the command, directory, user and environment of its stock unit file. Left out on purpose:
+# the stock units' reboot escalation (StartLimitAction=reboot, fallback.sh) and sd_notify.
+# Logs: journalctl -u stock-frank (etc.)
+R=/stock/root
+UNITS="stock-nats stock-capybara stock-frank stock-free-sleep stock-free-sleep-stream"
+die() { echo "eight-stock-run: $*" >&2; exit 1; }
+case "${1:-}" in
+stop)
+	for u in $UNITS; do systemctl stop "$u" 2> /dev/null; done
+	for m in var/volatile deviceinfo tmp run sys proc dev; do mountpoint -q "$R/$m" && umount -R "$R/$m"; done
+	exit 0 ;;
+status)
+	for u in $UNITS; do printf '%-26s %s\n' "$u" "$(systemctl is-active "$u" 2>&1)"; done
+	exit 0 ;;
+start) ;;
+*) die "usage: eight-stock-run start|stop|status" ;;
+esac
+mountpoint -q "$R" || die "$R is not mounted (run eight-stock-mount first)"
+mountpoint -q "$R/persistent" || die "$R/persistent is not mounted"
+for d in /dev/mmcblk0 /dev/mmcblk0p*; do
+	[ -b "$d" ] && [ "$(blockdev --getro "$d")" != 1 ] && die "$d is not read-only"
+done
+# the chroot sees this system's devices, kernel interfaces, D-Bus (BlueZ, NetworkManager) and /tmp
+mountpoint -q "$R/dev" || mount --rbind /dev "$R/dev"
+mountpoint -q "$R/proc" || mount -t proc proc "$R/proc"
+mountpoint -q "$R/sys" || mount --rbind /sys "$R/sys"
+mountpoint -q "$R/run" || mount --bind /run "$R/run"
+mountpoint -q "$R/tmp" || mount --bind /tmp "$R/tmp"
+# the stock fstab's own RAM file systems, and the directories its volatile setup creates
+mountpoint -q "$R/deviceinfo" || mount -t tmpfs -o rw,nosuid,nodev,size=2m tmpfs "$R/deviceinfo"
+mountpoint -q "$R/var/volatile" || mount -t tmpfs tmpfs "$R/var/volatile"
+mkdir -p "$R/var/volatile/log" "$R/var/volatile/tmp"
+chmod 1777 "$R/var/volatile/tmp"
+# fw_setenv inside the stock root only writes a log line (the eMMC is read-only anyway)
+for f in "$R"/sbin/fw_setenv "$R"/usr/sbin/fw_setenv "$R"/usr/bin/fw_setenv; do
+	[ -e "$f" ] || [ -L "$f" ] || continue
+	rm -f "$f"
+	printf '#!/bin/sh\necho "$(date -u +%%FT%%TZ) fw_setenv $*" >> /tmp/stock-fw-setenv.log\n' > "$f"
+	chmod 755 "$f"
+done
+# Nothing started from the stock root may restart or power off THIS system. The first run ended
+# that way 40 s in: logind got a reboot request while the stock services were starting. So:
+#   - reboot, poweroff, halt, shutdown inside the stock root only log who called them
+#   - systemctl inside the stock root logs every call and refuses the verbs that end the system
+#   - nmcli inside the stock root logs every call, then runs as usual
+#   - every stock unit runs without CAP_SYS_BOOT (see run() below)
+#   - the D-Bus policy below refuses logind's reboot/power-off methods; dbus-daemon logs the caller
+# Logs: /tmp/stock-blocked.log, /tmp/stock-systemctl.log, /tmp/stock-nmcli.log and the kernel log.
+standin() { # $1 = path below the stock root, $2 = kind
+	f=$R$1
+	[ -e "$f" ] || [ -L "$f" ] || return 0
+	grep -qs 'eight-stock-run stand-in' "$f" && return 0
+	case $2 in
+	block)
+		rm -f "$f"
+		cat > "$f" <<'EOS'
+#!/bin/sh
+# eight-stock-run stand-in: log the call, do nothing
+pc=$(tr '\0' ' ' < /proc/$PPID/cmdline 2> /dev/null)
+echo "$(date -u +%FT%TZ) $0 $* (parent $PPID: $pc)" >> /tmp/stock-blocked.log
+echo "eight-stock-run: blocked: $0 $* (parent $PPID: $pc)" > /dev/kmsg 2> /dev/null
+exit 0
+EOS
+		;;
+	systemctl)
+		[ -L "$f" ] && return 0
+		mv "$f" "$f.stock"
+		cat > "$f" <<EOS
+#!/bin/sh
+# eight-stock-run stand-in: log every call, refuse the verbs that end the system
+pc=\$(tr '\\0' ' ' < /proc/\$PPID/cmdline 2> /dev/null)
+echo "\$(date -u +%FT%TZ) systemctl \$* (parent \$PPID: \$pc)" >> /tmp/stock-systemctl.log
+for a in "\$@"; do
+	case "\$a" in
+	reboot | poweroff | halt | kexec | soft-reboot | suspend | hibernate | hybrid-sleep | isolate | emergency | rescue | default | exit | reboot.target | poweroff.target | halt.target | kexec.target)
+		echo "eight-stock-run: blocked: systemctl \$* (parent \$PPID: \$pc)" > /dev/kmsg 2> /dev/null
+		exit 0 ;;
+	esac
+done
+exec $1.stock "\$@"
+EOS
+		;;
+	log)
+		[ -L "$f" ] && return 0
+		mv "$f" "$f.stock"
+		cat > "$f" <<EOS
+#!/bin/sh
+# eight-stock-run stand-in: log every call, then run the real program
+pc=\$(tr '\\0' ' ' < /proc/\$PPID/cmdline 2> /dev/null)
+echo "\$(date -u +%FT%TZ) $(basename "$1") \$* (parent \$PPID: \$pc)" >> /tmp/stock-$(basename "$1").log
+exec $1.stock "\$@"
+EOS
+		;;
+	esac
+	chmod 755 "$f"
+}
+for b in reboot poweroff halt shutdown; do for d in /sbin /usr/sbin /bin /usr/bin; do standin "$d/$b" block; done; done
+for d in /bin /usr/bin; do standin "$d/systemctl" systemctl; standin "$d/nmcli" log; done
+if [ ! -e /etc/dbus-1/system.d/eight-no-reboot.conf ]; then
+	{
+		echo '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">'
+		echo '<busconfig><policy context="mandatory">'
+		for m in Reboot RebootWithFlags PowerOff PowerOffWithFlags Halt HaltWithFlags Suspend SuspendWithFlags Hibernate HibernateWithFlags HybridSleep SuspendThenHibernate ScheduleShutdown; do
+			echo "<deny send_destination=\"org.freedesktop.login1\" send_interface=\"org.freedesktop.login1.Manager\" send_member=\"$m\"/>"
+		done
+		echo '</policy></busconfig>'
+	} > /etc/dbus-1/system.d/eight-no-reboot.conf
+	systemctl reload dbus 2> /dev/null || pkill -HUP -x dbus-daemon
+	sleep 1
+fi
+# the stock firewall (port 3000 only over Tailscale, outbound limits) before anything listens
+/usr/local/sbin/eight-stock-fw status > /dev/null 2>&1 || die "the stock firewall rules are not applied (run eight-stock-fw apply, then eight-stock-fw confirm from a new session)"
+# a UART opened while its MCU is sending can end up with a held transmitter (see uart-xon.c)
+systemctl is-active --quiet eight-uart-unhold.service 2> /dev/null || systemctl start eight-uart-unhold.service 2> /dev/null ||
+	echo "eight-stock-run: WARNING: eight-uart-unhold.service is not running (a held MCU UART will not be released)"
+# name resolution: the stock resolv.conf points into its own /run
+rm -f "$R/etc/resolv.conf"
+cat /etc/resolv.conf > "$R/etc/resolv.conf"
+mkdir -p "$R/persistent/jetstream"
+ids=$(awk -F: '$1=="dac"{print $3":"$4}' "$R/etc/passwd")
+[ -n "$ids" ] || die "no user dac in the stock passwd"
+DUID=${ids%:*}; DGID=${ids#*:}
+# systemd looks User=/Group= up on this side, before it enters the stock root: give the stock
+# ids a name here (RAM only), otherwise the unit fails at step USER
+getent group "$DGID" > /dev/null || groupadd -g "$DGID" stock-dac
+getent passwd "$DUID" > /dev/null || useradd -u "$DUID" -g "$DGID" -M -d /home/dac -s /usr/sbin/nologin stock-dac
+run() { # $1 = unit name; rest = systemd-run options and the command
+	u=$1; shift
+	systemctl reset-failed "$u" 2> /dev/null
+	systemd-run --quiet --unit="$u" --collect -p RootDirectory="$R" -p Type=exec \
+		-p Restart=on-failure -p RestartSec=10 -p "CapabilityBoundingSet=~CAP_SYS_BOOT" \
+		-p Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@" ||
+		echo "eight-stock-run: could not start $u: $(systemctl show -p Result,ExecMainStatus "$u" 2>&1 | tr '\n' ' ')"
+}
+# eight-stock-run start [unit ...]: only the named ones (default: all)
+shift
+WANT=${*:-$UNITS}
+want() { case " $WANT " in *" $1 "*) return 0 ;; esac; return 1; }
+run_if() { if want "$1"; then run "$@"; fi; }
+run_if stock-nats -p Environment=GOMAXPROCS=4 \
+	/usr/bin/nats-server --name eight -js -sd /persistent/jetstream -c /etc/nats.conf
+want stock-capybara && chroot "$R" /opt/eight/bin/reset-capybara-cache.sh > /dev/null 2>&1
+run_if stock-capybara -p WorkingDirectory=/opt/eight -p MemoryMax=2000M \
+	-p Environment=LC_CTYPE=en_US.utf8 -p Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/root/.net \
+	-p Environment=NODE_ENV=production -p Environment=HOME=/root \
+	/opt/eight/bin/Eight.Capybara
+run_if stock-frank -p WorkingDirectory=/persistent -p Environment=DAC_SOCKET=/persistent/deviceinfo/dac.sock \
+	/bin/bash -c 'while [ ! -s /deviceinfo/capybara.run_info ]; do echo "Waiting for capybara..."; sleep 4; done; exec /opt/eight/bin/frankenfirmware'
+# free-sleep only answers browsers coming from the origin its stock unit names (this hub's own URL)
+ORIGIN=$(sed -n 's/^Environment=ALLOWED_ORIGIN=//p' "$R/etc/systemd/system/free-sleep.service" 2> /dev/null | tail -n 1)
+run_if stock-free-sleep -p User="$DUID" -p Group="$DGID" -p WorkingDirectory=/home/dac/free-sleep/server \
+	-p Environment=HOME=/home/dac -p Environment=NODE_ENV=production \
+	${ORIGIN:+-p} ${ORIGIN:+"Environment=ALLOWED_ORIGIN=$ORIGIN"} -p Environment=VOLTA_HOME=/home/dac/.volta \
+	-p Environment=PATH=/home/dac/.volta/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin \
+	/home/dac/.volta/bin/npm run start
+run_if stock-free-sleep-stream -p User="$DUID" -p Group="$DGID" -p WorkingDirectory=/home/dac/free-sleep/biometrics/ \
+	-p Environment=HOME=/home/dac \
+	/home/dac/venv/bin/python /home/dac/free-sleep/biometrics/stream/stream.py
+sleep 3
+"$0" status

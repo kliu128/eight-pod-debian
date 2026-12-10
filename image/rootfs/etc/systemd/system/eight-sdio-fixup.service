@@ -1,0 +1,12 @@
+[Unit]
+Description=Turn off single-burst DMA on the SDIO host, then load the MT7663 WiFi and Bluetooth drivers
+After=systemd-modules-load.service systemd-udev-settle.service
+ConditionPathExists=/sys/bus/platform/devices/11250000.mmc
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/eight-sdio-fixup
+
+[Install]
+WantedBy=multi-user.target

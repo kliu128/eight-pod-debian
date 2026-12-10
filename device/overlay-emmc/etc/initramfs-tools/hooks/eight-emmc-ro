@@ -1,0 +1,22 @@
+#!/bin/sh
+# initramfs-tools hook (RAM test only, comes with overlay-emmc): the eMMC has to be read-only
+# from the first moment a kernel sees it, also inside the initrd of a menu kernel, where
+# udev loads the eMMC host driver before the real root is up.
+PREREQ="udev"
+prereqs()
+{
+	echo "$PREREQ"
+}
+case $1 in
+prereqs)
+	prereqs
+	exit 0
+	;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+[ -e /etc/udev/rules.d/00-eight-emmc-ro.rules ] || exit 0
+mkdir -p "$DESTDIR/etc/udev/rules.d"
+cp /etc/udev/rules.d/00-eight-emmc-ro.rules "$DESTDIR/etc/udev/rules.d/"
+copy_exec /usr/sbin/blockdev /usr/sbin

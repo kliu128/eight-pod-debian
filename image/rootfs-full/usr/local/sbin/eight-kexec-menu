@@ -1,0 +1,405 @@
+#!/bin/sh
+# eight-kexec-menu [options]
+#
+# Boot what the boot menu says, the way U-Boot would on the real install - but in RAM.
+#
+#   1. Read the DEFAULT entry of /boot/extlinux/extlinux.conf: kernel, initrd, fdt, append.
+#   2. There is no persistent root, so the root travels along: make a squashfs of the
+#      running system (as it is now, upgrades and imported credentials included) and
+#      append it, as a cpio holding /rootfs.squashfs, to a copy of Debian's own
+#      initrd.img-<version>.
+#   3. kexec into exactly that kernel, that initrd (plus the appended root) and that fdt,
+#      with the entry's "append" line in which only root=... is replaced by boot=eightram
+#      (/etc/initramfs-tools/scripts/eightram mounts the squashfs + a tmpfs overlay).
+#   4. The hand-over itself is /usr/local/sbin/eight-handover, the sequence eight-return.sh
+#      uses: WiFi chip reset, hardware watchdog left armed, kexec -e, and every failure
+#      from there on is a SoC reset (cold boot into the stock OS).
+#
+# Until the hand-over starts nothing is irreversible: any problem ends this script with
+# exit status 1 and the system stays as it is.
+#
+#   -n, --dry-run     do everything up to and including "kexec -l", report, then unload
+#                     (measures the real memory peak without leaving)
+#       --build-only  only build the initrd and print the command line (works in a chroot)
+#       --label L     use menu entry L instead of the default one
+#       --fdt FILE    use this device tree instead of the entry's
+#       --extra "..." extra kernel arguments (tests: console=..., eight.testwdt=...)
+#       --stage DIR   DIR becomes /eight-stage of the next boot (env, post.sh, ...: see
+#                     eight-stage); without it the next boot keeps /etc/eight-test.env
+#       --force       go on despite: no WiFi module for that kernel, initrd without the
+#                     eightram script, memory estimates
+#       --keep        keep the work files (default with --build-only)
+# Environment:
+#   EIGHT_KEXEC_WORK   work directory on the root overlay (default /var/tmp/eight-kexec)
+#   EIGHT_KEXEC_COMP   mksquashfs compressor options (default "-comp zstd -Xcompression-level 3")
+#   EIGHT_KEXEC_MEM    mksquashfs cache memory (default 256M)
+#   EIGHT_KEXEC_FG=1   do not re-run as a transient systemd unit
+CONF=${EIGHT_EXTLINUX:-/boot/extlinux/extlinux.conf}
+W=${EIGHT_KEXEC_WORK:-/var/tmp/eight-kexec}
+COMP=${EIGHT_KEXEC_COMP:--comp zstd -Xcompression-level 3}
+SQMEM=${EIGHT_KEXEC_MEM:-256M}
+BIND=/run/eight-kexec/root
+EIGHT_REQUIRED_MODULE=mt7663s
+[ -r /etc/default/eight-boot ] && . /etc/default/eight-boot
+MODULE=$EIGHT_REQUIRED_MODULE
+ME=/usr/local/sbin/eight-kexec-menu
+
+usage() {
+	sed -n '2,/^# Environment:/p' "$0" | sed '$d; s/^# \{0,1\}//'
+	exit 2
+}
+
+# --- detach from the SSH session (it dies when WiFi is reset), unless told otherwise
+QUIETMODE=
+for a in "$@"; do
+	case "$a" in -n | --dry-run | --build-only | -h | --help) QUIETMODE=1 ;; esac
+done
+if [ -z "${INVOCATION_ID:-}" ] && [ -z "$QUIETMODE" ] && [ -z "${EIGHT_KEXEC_FG:-}" ] && [ -d /run/systemd/system ]; then
+	if systemd-run --quiet --collect --unit=eight-kexec-menu \
+		--setenv=EIGHT_KEXEC_WORK="$W" --setenv=EIGHT_KEXEC_COMP="$COMP" --setenv=EIGHT_KEXEC_MEM="$SQMEM" \
+		"$ME" "$@"; then
+		echo "eight-kexec-menu: running as eight-kexec-menu.service; follow it with: journalctl -fu eight-kexec-menu"
+		exit 0
+	fi
+	echo "eight-kexec-menu: could not detach, continuing in the foreground"
+fi
+
+DRY=
+BUILD=
+LABEL=
+FDT_OVERRIDE=
+EXTRA=
+STAGE=
+FORCE=
+KEEP=
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-n | --dry-run) DRY=1 ;;
+	--build-only) BUILD=1; KEEP=1 ;;
+	--label) LABEL=${2:?--label needs a value}; shift ;;
+	--fdt) FDT_OVERRIDE=${2:?--fdt needs a value}; shift ;;
+	--extra) EXTRA=${2?--extra needs a value}; shift ;;
+	--stage) STAGE=${2:?--stage needs a value}; shift ;;
+	--force) FORCE=1 ;;
+	--keep) KEEP=1 ;;
+	*) usage ;;
+	esac
+	shift
+done
+
+say() {
+	echo "eight-kexec-menu: $*"
+	[ -n "$BUILD" ] || echo "eight-kexec-menu: $*" > /dev/kmsg 2> /dev/null
+}
+SAMPLER=
+cleanup() {
+	[ -z "$SAMPLER" ] || kill "$SAMPLER" 2> /dev/null
+	mountpoint -q "$BIND" 2> /dev/null && umount "$BIND" 2> /dev/null
+	rm -f "$W/rootfs.squashfs" "$W/exclude" "$W/memlow" "$W/memlow.tmp"
+	rm -rf "$W/extra"
+	[ -n "$KEEP" ] || rm -rf "$W"
+}
+die() {
+	say "ERROR: $*"
+	say "nothing was changed; the system keeps running as it is"
+	if [ -z "$BUILD" ] && [ "$(cat /sys/kernel/kexec_loaded 2> /dev/null)" = 1 ]; then kexec -u 2> /dev/null; fi
+	cleanup
+	exit 1
+}
+refuse() { # a problem --force overrides
+	if [ -n "$FORCE" ]; then say "WARNING (--force): $*"; else die "$* (--force to go on anyway)"; fi
+}
+up() {
+	read -r _u _r < /proc/uptime
+	echo "${_u%%.*}"
+}
+mem_avail() { awk '$1 == "MemAvailable:" { print int($2 / 1024) }' /proc/meminfo; }
+mem_total() { awk '$1 == "MemTotal:" { print int($2 / 1024) }' /proc/meminfo; }
+mb() { echo $((($1 + 524288) / 1048576)); }
+fsize() { stat -c %s "$1"; }
+# lowest MemAvailable (MB) while a step runs
+sampler_start() {
+	mem_avail > "$W/memlow"
+	(
+		while :; do
+			m=$(mem_avail)
+			[ "$m" -ge "$(cat "$W/memlow")" ] || { echo "$m" > "$W/memlow.tmp" && mv "$W/memlow.tmp" "$W/memlow"; }
+			sleep 1
+		done
+	) &
+	SAMPLER=$!
+}
+sampler_stop() {
+	[ -z "$SAMPLER" ] || { kill "$SAMPLER" 2> /dev/null; wait "$SAMPLER" 2> /dev/null; }
+	SAMPLER=
+	m=$(mem_avail)
+	[ "$m" -ge "$(cat "$W/memlow")" ] || echo "$m" > "$W/memlow"
+	cat "$W/memlow"
+}
+
+trap '' HUP PIPE
+[ "$(id -u)" = 0 ] || { echo "eight-kexec-menu: must be root" >&2; exit 1; }
+
+# ---------------------------------------------------------------- 1. the menu entry
+resolve() { # paths are as U-Boot sees them; with /boot on its own partition they lack /boot
+	if [ -e "$1" ]; then echo "$1"; elif [ -e "/boot$1" ]; then echo "/boot$1"; else echo "$1"; fi
+}
+field() { # $1 = label, $2 = keyword, $3 = alternative keyword: rest of that line
+	awk -v want="$1" -v k1="$2" -v k2="${3:-}" '
+		$1 == "label" { cur = $2; next }
+		cur == want && ($1 == k1 || (k2 != "" && $1 == k2)) { $1 = ""; sub(/^[ \t]+/, ""); print; exit }
+	' "$CONF"
+}
+[ -s "$CONF" ] || die "no $CONF (run u-boot-update)"
+DEFAULT=$(awk '$1 == "default" { print $2; exit }' "$CONF")
+[ -n "$LABEL" ] || LABEL=$DEFAULT
+[ -n "$LABEL" ] || die "$CONF has no default entry"
+grep -Eq "^label[[:space:]]+$LABEL[[:space:]]*\$" "$CONF" || die "$CONF has no entry labelled $LABEL"
+M_LINUX=$(field "$LABEL" linux kernel)
+M_INITRD=$(field "$LABEL" initrd)
+M_FDT=$(field "$LABEL" fdt devicetree)
+M_APPEND=$(field "$LABEL" append)
+[ -n "$M_LINUX" ] || die "entry $LABEL names no kernel"
+[ -n "$M_INITRD" ] || die "entry $LABEL names no initrd (boot=eightram lives in Debian's initrd)"
+[ -n "$M_FDT" ] || die "entry $LABEL names no fdt (U_BOOT_FDT in /etc/default/u-boot must be an absolute path that exists)"
+KERNEL=$(resolve "$M_LINUX")
+INITRD=$(resolve "$M_INITRD")
+FDT=$(resolve "$M_FDT")
+[ -z "$FDT_OVERRIDE" ] || FDT=$FDT_OVERRIDE
+for f in "$KERNEL" "$INITRD" "$FDT"; do [ -f "$f" ] || die "$f does not exist"; done
+b=${KERNEL##*/}
+REL=${b#*-}
+
+ARGS=
+seen=
+for a in $M_APPEND; do
+	case "$a" in
+	root=*) a=boot=eightram; seen=1 ;;
+	esac
+	ARGS="$ARGS $a"
+done
+[ -n "$seen" ] || ARGS="$ARGS boot=eightram"
+ARGS="${ARGS# }${EXTRA:+ $EXTRA}"
+
+say "menu entry $LABEL$([ "$LABEL" = "$DEFAULT" ] && echo ' (the default)' || echo " (NOT the default, which is $DEFAULT)") of $CONF"
+say "  kernel  $KERNEL ($(mb "$(fsize "$KERNEL")") MB)"
+say "  initrd  $INITRD ($(mb "$(fsize "$INITRD")") MB) + the running root as /rootfs.squashfs"
+say "  fdt     $FDT$([ -z "$FDT_OVERRIDE" ] || echo "  (--fdt, the entry says $M_FDT)")"
+say "  append  $M_APPEND"
+say "  booted with: $ARGS"
+
+# ---------------------------------------------------------------- 2. sanity
+[ -d "/lib/modules/$REL" ] || die "no /lib/modules/$REL: the root would have no modules for that kernel"
+if ! ls "/lib/modules/$REL/updates/dkms/$MODULE".ko* > /dev/null 2>&1 && ! modinfo -k "$REL" "$MODULE" > /dev/null 2>&1; then
+	refuse "kernel $REL has no $MODULE module: it would come up without WiFi"
+fi
+command -v mksquashfs > /dev/null || die "mksquashfs is not installed (squashfs-tools)"
+[ -n "$BUILD" ] || command -v kexec > /dev/null || die "kexec is not installed"
+if command -v lsinitramfs > /dev/null; then
+	# (grep -c reads to the end: under systemd SIGPIPE is ignored and lsinitramfs would
+	# complain about a pipe that grep -q closed early)
+	[ "$(lsinitramfs "$INITRD" 2> /dev/null | grep -cx 'scripts/eightram')" -ge 1 ] ||
+		refuse "$INITRD does not contain scripts/eightram (update-initramfs -u -k $REL)"
+fi
+if [ -z "$BUILD" ] && [ -r /run/eight-deadman.deadline ]; then
+	d=$(cat /run/eight-deadman.deadline)
+	case "$d" in
+	off | '' | *[!0-9]*) ;;
+	*) [ $((d - $(up))) -ge 600 ] || say "WARNING: the dead-man timer fires in $((d - $(up))) s; if that is during the build, the box returns to the stock OS (eight-hold 30)" ;;
+	esac
+fi
+
+# ---------------------------------------------------------------- 3. the root, as a squashfs
+case "$W" in /run/* | /tmp/* | /proc/* | /sys/* | /dev/*) die "EIGHT_KEXEC_WORK must be on the root file system" ;; esac
+rm -rf "$W"
+mkdir -p "$W" "$BIND" || die "cannot create $W"
+T0=$(up)
+MEM0=$(mem_avail)
+
+# the next boot should not start before now (no RTC to rely on)
+if [ -f /etc/eight-test.env ]; then
+	sed -i '/^STAGE_EPOCH=/d' /etc/eight-test.env && echo "STAGE_EPOCH='$(date +%s)'" >> /etc/eight-test.env
+fi
+
+# A plain bind mount of / shows the root file system alone: /proc, /sys, /dev, /run, /tmp
+# and every other mount are just their empty mount points in it.
+mountpoint -q "$BIND" && umount "$BIND"
+mount --bind / "$BIND" || die "cannot bind-mount / on $BIND"
+cat > "$W/exclude" << EOF
+${W#/}
+var/tmp/*
+tmp/*
+run/*
+eight-stage
+eight-root
+var/cache/apt/archives/*.deb
+var/cache/apt/archives/partial/*
+var/cache/apt/*.bin
+var/lib/apt/lists/*
+usr/src/linux-source-*.tar.*
+var/lib/eight-drill/hidden
+usr/local/sbin/eight-stage-post
+var/log/journal/*
+var/lib/systemd/coredump/*
+var/cache/debconf/*-old
+var/lib/dpkg/*-old
+root/.cache
+EOF
+say "building the root squashfs from the running system (mksquashfs $COMP, cache $SQMEM)"
+sampler_start
+# shellcheck disable=SC2086
+out=$(mksquashfs "$BIND" "$W/rootfs.squashfs" -noappend -no-progress -quiet -b 1M $COMP -mem "$SQMEM" \
+	-wildcards -ef "$W/exclude" 2>&1) || {
+	sampler_stop > /dev/null
+	die "mksquashfs failed: $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+}
+umount "$BIND"
+SQ=$(fsize "$W/rootfs.squashfs")
+T1=$(up)
+say "root squashfs: $(mb "$SQ") MB in $((T1 - T0)) s"
+
+# ---------------------------------------------------------------- 4. initrd = Debian's + cpio(/rootfs.squashfs) [+ cpio.gz(extras)]
+zeros() { [ "$1" -le 0 ] || head -c "$1" /dev/zero; }
+pad4() { zeros $(((4 - $1 % 4) % 4)); }
+newc() { # $1 = name, $2 = mode (octal), $3 = size: a newc header, padded
+	_n=$((${#1} + 1))
+	printf '070701%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X' 1 "$((0$2))" 0 0 1 0 "$3" 0 0 0 0 "$_n" 0
+	printf '%s\0' "$1"
+	pad4 $((110 + _n))
+}
+ISZ=$(fsize "$INITRD")
+{
+	cat "$INITRD"
+	pad4 "$ISZ" # a cpio that follows a compressed one must start on a 4-byte boundary
+	newc rootfs.squashfs 100644 "$SQ"
+	cat "$W/rootfs.squashfs"
+	pad4 "$SQ"
+	newc 'TRAILER!!!' 0 0
+} > "$W/initrd.img" || { sampler_stop > /dev/null; die "cannot write $W/initrd.img (root overlay full?)"; }
+rm -f "$W/rootfs.squashfs"
+MID=$(fsize "$W/initrd.img")
+[ $((MID % 4)) = 0 ] || { sampler_stop > /dev/null; die "internal error: cpio not aligned"; }
+
+mkdir -p "$W/extra/eight-root/var/log"
+{
+	echo "eight-kexec-menu $(date -u +%Y-%m-%dT%H:%M:%SZ), from kernel $(uname -r) at uptime $(up) s"
+	echo "menu entry: $LABEL (default: $DEFAULT)"
+	echo "kernel: $KERNEL"
+	echo "initrd: $INITRD ($ISZ bytes) + rootfs.squashfs ($SQ bytes, $COMP)"
+	echo "fdt: $FDT"
+	echo "command line: $ARGS"
+} > "$W/extra/eight-root/var/log/eight-kexec-menu.last"
+if [ -n "$STAGE" ]; then
+	[ -d "$STAGE" ] || { sampler_stop > /dev/null; die "--stage $STAGE is not a directory"; }
+	mkdir -p "$W/extra/eight-stage"
+	cp -a "$STAGE/." "$W/extra/eight-stage/" || { sampler_stop > /dev/null; die "cannot copy $STAGE"; }
+	say "staged for the next boot: $(cd "$W/extra/eight-stage" && find . -type f | sed 's#^\./##' | tr '\n' ' ')"
+fi
+EXK=$(du -sk "$W/extra" | cut -f1)
+python3 /usr/local/bin/mkcpio.py "$W/extra" | gzip -1 >> "$W/initrd.img" || { sampler_stop > /dev/null; die "cannot append the extras cpio"; }
+rm -rf "$W/extra"
+PAY=$(fsize "$W/initrd.img")
+LOW1=$(sampler_stop)
+T2=$(up)
+say "initrd: $W/initrd.img, $(mb "$PAY") MB (Debian initrd $(mb "$ISZ") MB + root $(mb "$SQ") MB), built in $((T2 - T0)) s"
+say "memory: MemAvailable $MEM0 MB before, lowest $LOW1 MB during the build, $(mem_avail) MB now (of $(mem_total) MB)"
+
+# The next kernel unpacks all of this into its rootfs while the initrd itself still sits
+# in memory. That rootfs is a tmpfs limited to HALF of the memory the initrd leaves free
+# (the kernel sizes it before it gives the initrd's pages back); rootfstype=ramfs lifts
+# the limit. An unpack that does not fit ends in "Initramfs unpacking failed: write
+# error" and a truncated /rootfs.squashfs.
+IUN=$( (zstd -dcq "$INITRD" 2> /dev/null || xz -dcq "$INITRD" 2> /dev/null || gzip -dcq "$INITRD" 2> /dev/null) | wc -c)
+[ "$IUN" -gt "$ISZ" ] || IUN=$((ISZ * 4))
+NEED=$(((SQ + IUN) / 1048576 + EXK / 1024 + 16))
+PAYMB=$((PAY / 1048576))
+LIMIT=$((($(mem_total) - PAYMB) / 2))
+say "next boot: initrd $PAYMB MB unpacks to about $NEED MB (Debian initrd $((IUN / 1048576)) MB, root $(mb "$SQ") MB, extras $((EXK / 1024)) MB); rootfs tmpfs limit about $LIMIT MB"
+[ $((PAYMB + NEED + 150)) -lt "$(mem_total)" ] ||
+	refuse "the next kernel cannot hold the initrd ($PAYMB MB) and its unpacked contents ($NEED MB) in $(mem_total) MB of RAM"
+case " $ARGS " in
+*" rootfstype=ramfs "*) ;;
+*) [ "$NEED" -lt "$LIMIT" ] ||
+	refuse "the unpacked initramfs (about $NEED MB) does not fit the next kernel's rootfs tmpfs (about $LIMIT MB: half of what the initrd leaves of the RAM); --extra rootfstype=ramfs lifts that limit" ;;
+esac
+
+if [ -n "$BUILD" ]; then
+	say "build only: stopping here"
+	echo "INITRD=$W/initrd.img"
+	echo "KERNEL=$KERNEL"
+	echo "FDT=$FDT"
+	echo "CMDLINE=$ARGS"
+	cleanup
+	exit 0
+fi
+
+# ---------------------------------------------------------------- 5. load
+# kexec reads the initrd into its own memory and the kernel copies kernel + initrd once
+# more. While it does that the kernel also sets aside every free page it comes across
+# that lies where the image will finally go, so in the worst case another image's worth
+# is tied up until the load is done. Too little memory makes "kexec -l" fail (harmless:
+# this script stops, nothing has changed).
+A=$(mem_avail)
+IMG=$(((PAY + $(fsize "$KERNEL")) / 1048576))
+[ "$A" -gt $((PAYMB + IMG + 100)) ] ||
+	refuse "not enough memory to load: MemAvailable $A MB, kexec needs $((PAYMB + IMG)) MB (up to $((PAYMB + 2 * IMG)) MB) more"
+[ "$A" -gt $((PAYMB + 2 * IMG + 100)) ] ||
+	say "WARNING: MemAvailable $A MB is below the worst case of the load ($((PAYMB + 2 * IMG)) MB): kexec -l may fail"
+
+# the device tree: a copy, because kexec-tools (arm64) silently refuses one whose
+# /chosen/kaslr-seed is not zero
+cp "$FDT" "$W/menu.dtb" || die "cannot copy $FDT"
+if fdtget -t x "$W/menu.dtb" /chosen kaslr-seed > /dev/null 2>&1; then
+	fdtput -t x "$W/menu.dtb" /chosen kaslr-seed 0 0 || die "could not clear kaslr-seed in the device tree"
+	say "fdt: /chosen/kaslr-seed cleared in the copy handed to kexec"
+fi
+
+# one hand-over at a time: the lock eight-return.sh holds while it runs
+mkdir -p /run/eight-return
+exec 9> /run/eight-return/lock
+flock -n 9 || die "eight-return.sh is running: a return to the stock OS is in progress"
+
+[ "$(cat /sys/kernel/kexec_loaded)" = 0 ] || kexec -u
+sampler_start
+# --kexec-syscall: Debian's kernel has no kexec_file_load. --no-checks: skip the purgatory's
+#   SHA-256 pass, which runs with the caches off and outlasts the 31 s watchdog.
+# /run/eight-kexec.opts (tests only): more options for "kexec -l", e.g. --mem-min=0x70200000 to
+#   choose where the next kernel is placed.
+KOPTS=$(cat /run/eight-kexec.opts 2> /dev/null || true)
+[ -z "$KOPTS" ] || say "extra kexec options from /run/eight-kexec.opts: $KOPTS"
+# shellcheck disable=SC2086
+out=$(kexec --kexec-syscall --no-checks $KOPTS -l "$KERNEL" --initrd="$W/initrd.img" --dtb="$W/menu.dtb" --command-line="$ARGS" 2>&1) || {
+	LOW2=$(sampler_stop)
+	printf '%s\n' "$out" > /var/log/eight-kexec-menu.kexec-l.log
+	die "kexec -l failed (MemAvailable went down to $LOW2 MB): $(printf '%s' "$out" | head -n 2 | tr '\n' ' ') [all of it: /var/log/eight-kexec-menu.kexec-l.log]"
+}
+LOW2=$(sampler_stop)
+printf '%s\n' "$out" > /var/log/eight-kexec-menu.kexec-l.log
+[ "$(cat /sys/kernel/kexec_loaded)" = 1 ] || die "kexec image not loaded"
+[ -z "$KOPTS" ] || say "kexec -l said: $(grep -aiE 'kernel|initrd|dtb|segment\[' /var/log/eight-kexec-menu.kexec-l.log | head -n 12 | tr '\n' ';' | cut -c1-900)"
+T3=$(up)
+say "menu kernel $REL loaded in $((T3 - T2)) s; MemAvailable lowest $LOW2 MB while loading, $(mem_avail) MB now"
+say "summary: payload $(mb "$PAY") MB; peak extra memory about $((MEM0 - (LOW1 < LOW2 ? LOW1 : LOW2))) MB of $MEM0 MB available at the start; $((T3 - T0)) s in all"
+
+if [ -n "$DRY" ]; then
+	kexec -u
+	say "dry run: unloaded again, stopping before the WiFi reset, watchdog hand-over and kexec -e"
+	cleanup
+	exit 0
+fi
+
+# ---------------------------------------------------------------- 6. hand over
+# From here eight-wdt-guard gives the hand-over 120 s before it resets the SoC.
+up > /run/eight-return.started
+say "handing over to $REL (every failure from here on is a SoC reset)"
+EIGHT_HANDOVER_TAG=eight-kexec-menu EIGHT_HANDOVER_NEXT="the menu kernel" \
+	EIGHT_HANDOVER_NOWIFI="the menu kernel may come up without WiFi (net-health then returns to the stock OS)" \
+	/usr/local/sbin/eight-handover
+say "SoC reset (hand-over ended without a kexec, status $?)"
+echo b > /proc/sysrq-trigger
+sleep 3
+reboot -f
+sleep 3
+systemctl reboot --force --force
+pkill -KILL -f /usr/local/sbin/eight-wdt-guard
+while :; do sleep 60; done

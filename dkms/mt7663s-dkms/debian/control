@@ -1,0 +1,29 @@
+Source: mt7663s-dkms
+Section: kernel
+Priority: optional
+Maintainer: eight-pod-debian local packages <root@localhost>
+Build-Depends: debhelper-compat (= 13), dh-sequence-dkms
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+
+Package: mt7663s-dkms
+Architecture: all
+Depends: ${misc:Depends},
+         linux-headers-arm64 | linux-headers-generic,
+         linux-source | linux-source-6.12,
+         xz-utils
+Recommends: firmware-mediatek
+Description: MediaTek MT7663S SDIO WiFi driver for Debian kernels (DKMS)
+ mt7663s is the mainline driver for MediaTek MT7663 WiFi chips on SDIO
+ (ID 037a:7603).  Debian's arm64 kernels build the modules it depends on
+ (mt76, mt76-sdio, mt76-connac-lib, mt7615-common, mt7663-usb-sdio-common),
+ but not the driver itself, because CONFIG_MT7663S is not set.
+ .
+ This package builds only the missing mt7663s module with DKMS.  It contains
+ no driver source: for each kernel, sdio.c, sdio_mcu.c and the private mt76
+ headers are extracted from the linux-source-X.Y package of the same upstream
+ version as that kernel, and the build fails if that source is not installed.
+ .
+ The linux-image, linux-headers and linux-source metapackages have to come
+ from the same suite, so that all three move together on a kernel update.
+ The firmware is in the package firmware-mediatek (non-free-firmware).

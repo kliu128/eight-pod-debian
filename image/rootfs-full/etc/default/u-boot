@@ -1,0 +1,23 @@
+## /etc/default/u-boot - configuration for u-boot-update(8)
+## Eight Pod: U-Boot runs "sysboot" on the extlinux.conf of the Debian slot (b).
+## In the RAM image nothing but eight-kexec-menu reads the result.
+##
+## U_BOOT_FDT is absolute: u-boot-update then writes "fdt <that path>" for every
+## kernel if the file exists. The board DTB does not depend on the kernel version.
+## eight-menu-guard (kernel hooks, after u-boot-update) owns the "default" line.
+U_BOOT_UPDATE="true"
+U_BOOT_ALTERNATIVES="default"
+U_BOOT_DEFAULT="l0"
+U_BOOT_ENTRIES="all"
+U_BOOT_MENU_LABEL="Debian GNU/Linux"
+# No console= here, on purpose (both measured on the hub):
+#  - "console=ttyS0" binds the console to serial line 0, and the 8250_mtk driver numbers the
+#    UARTs in probe order, not by the device tree aliases. When an MCU UART happens to probe
+#    first it becomes ttyS0, the whole kernel log is written to it and the kernel stops there.
+#  - Without any console= the kernel enables the VT console first (so /dev/console can always
+#    be opened: Debian's initrd does not start init without one) and then the UART the device
+#    tree names in stdout-path, whatever its number.
+U_BOOT_PARAMETERS="rootwait watchdog.open_timeout=120 net.ifnames=0 panic=10 iomem=relaxed"
+U_BOOT_ROOT="root=PARTLABEL=rootfs_b"
+U_BOOT_TIMEOUT="20"
+U_BOOT_FDT="/boot/dtb/mt8365-eight-pod.dtb"

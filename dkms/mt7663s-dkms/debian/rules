@@ -1,0 +1,20 @@
+#!/usr/bin/make -f
+
+include /usr/share/dpkg/pkg-info.mk
+
+# DKMS source directory: /usr/src/mt7663s-<version>
+destdir = usr/src/mt7663s-$(DEB_VERSION_UPSTREAM)
+
+%:
+	dh $@
+
+# Nothing to compile here; ./Makefile is for the DKMS build on the target.
+override_dh_auto_configure override_dh_auto_build override_dh_auto_test override_dh_auto_install override_dh_auto_clean:
+
+override_dh_install:
+	dh_install Makefile Kbuild dkms-pre-build.sh $(destdir)
+
+# Installs dkms.conf into $(destdir) with #MODULE_VERSION# filled in and
+# generates the postinst/prerm that register the module with DKMS.
+override_dh_dkms:
+	dh_dkms -V $(DEB_VERSION_UPSTREAM) -- dkms.conf

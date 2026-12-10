@@ -1,0 +1,9 @@
+[Unit]
+Description=Eight Pod: wait for the network health heartbeat (/run/eight-net-ok)
+
+[Path]
+PathExists=/run/eight-net-ok
+Unit=eight-boot-success.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=Eight Pod: optional post-boot hook staged as /eight-stage/post.sh
+After=multi-user.target
+ConditionPathExists=/usr/local/sbin/eight-stage-post
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/eight-stage-post
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=10min
+
+[Install]
+WantedBy=default.target

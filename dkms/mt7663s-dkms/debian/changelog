@@ -1,0 +1,6 @@
+mt7663s-dkms (1.0) unstable; urgency=medium
+
+  * Initial package: build mt7663s (CONFIG_MT7663S) for Debian kernels from
+    the matching linux-source-X.Y tarball.
+
+ -- eight-pod-debian local packages <root@localhost>  Wed, 09 Dec 2026 12:00:00 +0000

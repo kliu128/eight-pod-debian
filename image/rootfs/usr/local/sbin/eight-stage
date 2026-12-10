@@ -1,0 +1,148 @@
+#!/bin/sh
+# eight-stage: consume /eight-stage, which an extra (gzip'd) cpio appended to the
+# initramfs on the device supplies. Everything is optional.
+#
+#   env                         KEY=VAL lines: STOCK_MAC, DEADMAN_MIN (20), HEALTH_MIN (5),
+#                               HEALTH_REQUIRE ("wifi route reach tailscale"), STAGE_EPOCH (date +%s),
+#                               WIFI_PREFER (SSID of the saved network to use first)
+#   nm/*.nmconnection           NetworkManager keyfiles from the stock OS
+#   ssh/ssh_host_*              sshd host keys
+#   ssh/authorized_keys         extra keys appended to root's authorized_keys
+#   tailscale/tailscaled        static binaries from the stock OS
+#   tailscale/tailscale
+#   tailscale/state/*           contents of the stock --statedir
+#   tailscale/defaults          stock /etc/default/tailscaled (PORT=, FLAGS=)
+#   stock/Image, stock/stock.dtb  kernel + DTB used to kexec back to the stock OS
+#   stock/initrd                (tests only) initrd for the kexec back
+#   post.sh                     run once after multi-user.target (eight-stage-post.service)
+S=/eight-stage
+ENV=/etc/eight-test.env
+log() { echo "eight-stage: $*"; }
+
+# A root made by eight-kexec-menu (squashfs of the running system, booted again from RAM)
+# already holds everything an earlier boot imported, $ENV included, and normally has no
+# /eight-stage at all: keep that $ENV unless a new env file is staged.
+KEPT=
+if [ ! -f "$S/env" ] && [ -s "$ENV" ]; then
+	KEPT=1
+	log "no $S/env: keeping $ENV from the boot this root was copied from"
+else
+	umask 077
+	: > "$ENV.tmp"
+	if [ -f "$S/env" ]; then
+		# keep only well-formed KEY=VAL lines, strip CRs
+		# (values are re-written single-quoted so the file is safe to source)
+		tr -d '\r' < "$S/env" | grep -E '^[A-Z_][A-Z0-9_]*=[A-Za-z0-9 _.,:@/+-]*$' |
+			sed "s/^\([A-Z_][A-Z0-9_]*\)=\(.*\)\$/\1='\2'/" >> "$ENV.tmp"
+	fi
+	grep -q '^DEADMAN_MIN=' "$ENV.tmp" || echo "DEADMAN_MIN='20'" >> "$ENV.tmp"
+	grep -q '^HEALTH_MIN=' "$ENV.tmp" || echo "HEALTH_MIN='5'" >> "$ENV.tmp"
+	mv "$ENV.tmp" "$ENV"
+	chmod 0644 "$ENV"
+	umask 022
+fi
+
+get() { sed -n "s/^$1='\(.*\)'\$/\1/p" "$ENV" | tail -n 1; }
+STOCK_MAC=$(get STOCK_MAC)
+WIFI_PREFER=$(get WIFI_PREFER)
+STAGE_EPOCH=$(get STAGE_EPOCH)
+
+# Returned from a previous test run? (set by eight-return.sh in the kexec DTB)
+if [ -r /proc/device-tree/chosen/eight-test-reason ]; then
+	log "this boot was entered by eight-return.sh, reason=$(tr -d '\0' < /proc/device-tree/chosen/eight-test-reason)"
+fi
+
+# Clock: without a working RTC the kernel starts at 1970; TLS (Tailscale) needs sane time.
+case "$STAGE_EPOCH" in
+'' | *[!0-9]*) ;;
+*)
+	if [ "$(date +%s)" -lt "$STAGE_EPOCH" ]; then
+		date -u -s "@$STAGE_EPOCH" > /dev/null && log "clock set from STAGE_EPOCH to $(date -u)"
+	fi
+	;;
+esac
+
+if [ ! -d "$S" ]; then
+	if [ -n "$KEPT" ]; then
+		log "no $S: nothing staged (DEADMAN_MIN=$(get DEADMAN_MIN) HEALTH_MIN=$(get HEALTH_MIN))"
+	else
+		log "no $S: nothing staged (defaults written to $ENV)"
+	fi
+	exit 0
+fi
+
+# NetworkManager keyfiles
+if ls "$S"/nm/*.nmconnection > /dev/null 2>&1; then
+	mkdir -p /etc/NetworkManager/system-connections
+	for f in "$S"/nm/*.nmconnection; do
+		dst="/etc/NetworkManager/system-connections/$(basename "$f")"
+		# the stock profiles carry their own autoconnect priorities; WIFI_PREFER=<ssid> puts the
+		# profile for that network first on this system (the stock OS keeps its own order)
+		pref=0
+		[ -n "$WIFI_PREFER" ] && [ "$(sed -n 's/^ssid=//p' "$f" | head -n 1)" = "$WIFI_PREFER" ] && pref=1
+		awk -v mac="$STOCK_MAC" -v pref="$pref" '
+			/^\[/ { sect = $0 }
+			/^interface-name=/ { next }
+			pref == 1 && sect == "[connection]" && /^autoconnect-priority=/ { next }
+			pref == 1 && $0 == "[connection]" { print; print "autoconnect-priority=50"; next }
+			(sect == "[wifi]" || sect == "[802-11-wireless]") && /^(cloned-mac-address|mac-address|mac-address-randomization)=/ { next }
+			{ print }
+			($0 == "[wifi]" || $0 == "[802-11-wireless]") && mac != "" { print "cloned-mac-address=" mac }
+		' "$f" > "$dst"
+		chown root:root "$dst"
+		chmod 0600 "$dst"
+		log "installed NM connection $(basename "$f")$([ $pref = 1 ] && echo " (preferred: WIFI_PREFER)")"
+	done
+fi
+
+# sshd host keys (keeps the host identity the stock OS has)
+if ls "$S"/ssh/ssh_host_* > /dev/null 2>&1; then
+	cp "$S"/ssh/ssh_host_* /etc/ssh/
+	chown root:root /etc/ssh/ssh_host_*
+	chmod 0600 /etc/ssh/ssh_host_*_key
+	chmod 0644 /etc/ssh/ssh_host_*.pub 2> /dev/null
+	log "installed ssh host keys"
+fi
+if [ -f "$S/ssh/authorized_keys" ]; then
+	mkdir -p /root/.ssh
+	chmod 0700 /root/.ssh
+	cat "$S/ssh/authorized_keys" >> /root/.ssh/authorized_keys
+	chmod 0600 /root/.ssh/authorized_keys
+	log "appended staged authorized_keys"
+fi
+
+# Tailscale
+if [ -f "$S/tailscale/tailscaled" ]; then
+	mkdir -p /opt/tailscale /var/lib/tailscale
+	chmod 0700 /var/lib/tailscale
+	for b in tailscaled tailscale; do
+		if [ -e "$S/tailscale/$b" ] || [ -L "$S/tailscale/$b" ]; then
+			mv "$S/tailscale/$b" /opt/tailscale/
+			[ -L "/opt/tailscale/$b" ] || chmod 0755 "/opt/tailscale/$b"
+		fi
+	done
+	if [ -d "$S/tailscale/state" ]; then
+		cp -a "$S/tailscale/state/." /var/lib/tailscale/
+		chown -R root:root /var/lib/tailscale
+		chmod -R go-rwx /var/lib/tailscale
+	fi
+	[ -f "$S/tailscale/defaults" ] && cp "$S/tailscale/defaults" /etc/default/tailscaled
+	log "installed tailscale binaries$([ -f /var/lib/tailscale/tailscaled.state ] && echo ' and state')"
+fi
+
+# Kernel + DTB to kexec back to the stock OS
+if [ -f "$S/stock/Image" ] && [ -f "$S/stock/stock.dtb" ]; then
+	mkdir -p /boot/stock
+	mv "$S"/stock/* /boot/stock/
+	log "installed stock kernel for the return path ($(ls /boot/stock | tr '\n' ' '))"
+fi
+
+if [ -f "$S/post.sh" ]; then
+	cp "$S/post.sh" /usr/local/sbin/eight-stage-post
+	chmod 0755 /usr/local/sbin/eight-stage-post
+	log "installed post-boot hook"
+fi
+
+rm -rf "$S"
+log "done (DEADMAN_MIN=$(get DEADMAN_MIN) HEALTH_MIN=$(get HEALTH_MIN))"
+exit 0

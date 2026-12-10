@@ -1,0 +1,74 @@
+#!/bin/sh
+# eight-boot-trial arm <kernel release>   a new default kernel: the next boot is a trial
+# eight-boot-trial success                this boot proved healthy: mark the slot good
+# eight-boot-trial show                   state files and the eight-fw-setenv log
+#
+# U-Boot side of the A/B fallback for the Debian slot. U-Boot boots a slot whose
+# success flag is clear only while its retry counter lasts, then falls back to the
+# vendor slot. So:
+#   arm       success flag := no, retry counter := EIGHT_RETRIES   (eight-menu-guard calls
+#             this when the default menu entry becomes a different kernel)
+#   success   success flag := yes, retry counter := EIGHT_RETRIES  (eight-boot-success.service,
+#             started once the network health heartbeat /run/eight-net-ok exists)
+# Variable names and values: /etc/default/eight-boot. Every write goes through
+# /usr/local/sbin/eight-fw-setenv, which in the RAM image only logs.
+EIGHT_SLOT=b
+EIGHT_RETRIES=3
+EIGHT_SUCCESS_NO=0
+EIGHT_SUCCESS_YES=1
+[ -r /etc/default/eight-boot ] && . /etc/default/eight-boot
+: "${EIGHT_VAR_SUCCESS:=boot_${EIGHT_SLOT}_success}"
+: "${EIGHT_VAR_RETRY:=retry_boot_${EIGHT_SLOT}}"
+STATE=/var/lib/eight-boot
+SETENV=/usr/local/sbin/eight-fw-setenv
+LOG=/run/eight-fw-setenv.log
+
+say() { echo "eight-boot-trial: $*"; }
+setenv() {
+	"$SETENV" "$@" || { say "ERROR: $SETENV $* failed"; return 1; }
+}
+
+case "${1:-}" in
+arm)
+	rel=${2:-}
+	[ -n "$rel" ] || { echo "usage: eight-boot-trial arm <kernel release>" >&2; exit 2; }
+	mkdir -p "$STATE"
+	rc=0
+	setenv "$EIGHT_VAR_SUCCESS" "$EIGHT_SUCCESS_NO" || rc=1
+	setenv "$EIGHT_VAR_RETRY" "$EIGHT_RETRIES" || rc=1
+	echo "$rel" > "$STATE/trial-kernel"
+	say "trial boot armed for $rel: $EIGHT_VAR_SUCCESS=$EIGHT_SUCCESS_NO $EIGHT_VAR_RETRY=$EIGHT_RETRIES"
+	exit $rc
+	;;
+success)
+	if [ ! -e /run/eight-net-ok ]; then
+		say "no /run/eight-net-ok: the network is not known to be healthy, not marking this boot good"
+		exit 1
+	fi
+	mkdir -p "$STATE"
+	rc=0
+	setenv "$EIGHT_VAR_SUCCESS" "$EIGHT_SUCCESS_YES" || rc=1
+	setenv "$EIGHT_VAR_RETRY" "$EIGHT_RETRIES" || rc=1
+	rel=$(uname -r)
+	echo "$rel" > "$STATE/good-kernel"
+	if [ "$(cat "$STATE/trial-kernel" 2> /dev/null)" = "$rel" ]; then rm -f "$STATE/trial-kernel"; fi
+	say "boot of $rel marked good: $EIGHT_VAR_SUCCESS=$EIGHT_SUCCESS_YES $EIGHT_VAR_RETRY=$EIGHT_RETRIES"
+	exit $rc
+	;;
+show)
+	say "slot $EIGHT_SLOT: success variable $EIGHT_VAR_SUCCESS, retry variable $EIGHT_VAR_RETRY (retries $EIGHT_RETRIES)"
+	say "default kernel: $(cat "$STATE/default-kernel" 2> /dev/null || echo '(not recorded)')"
+	say "trial pending for: $(cat "$STATE/trial-kernel" 2> /dev/null || echo '(none)')"
+	say "last kernel marked good: $(cat "$STATE/good-kernel" 2> /dev/null || echo '(none)')"
+	if [ -s "$LOG" ]; then
+		say "$LOG ($(wc -l < "$LOG") calls):"
+		sed 's/^/    /' "$LOG"
+	else
+		say "$LOG: empty (no call since boot)"
+	fi
+	;;
+*)
+	echo "usage: eight-boot-trial arm <kernel release> | success | show" >&2
+	exit 2
+	;;
+esac

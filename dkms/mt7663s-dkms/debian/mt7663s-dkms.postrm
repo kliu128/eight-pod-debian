@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+# Sources saved by dkms-pre-build.sh, one archive per kernel.
+if [ "$1" = purge ]; then
+    rm -rf /var/lib/mt7663s-dkms
+fi
+
+#DEBHELPER#

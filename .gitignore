@@ -1,0 +1,22 @@
+# build outputs (images, kernels, logs)
+/build*/
+*.dtb
+
+# per-machine settings for device/*.sh
+/device/local.env
+
+# hot-patch overlays used while iterating on hardware; their content now lives in image/
+/device/overlay-fixes/
+/device/overlay-sdio/
+# compiled by image/build.sh from image/src/ramlog.c
+/device/overlay-ramlog/usr/local/sbin/ramlog
+
+# dts/ksrc: only what dts/build.sh includes is kept (dt-bindings and the MediaTek .dtsi files)
+/dts/ksrc/config-arm64
+/dts/ksrc/linux-source-6.12/Documentation/
+/dts/ksrc/linux-source-6.12/Makefile
+/dts/ksrc/linux-source-6.12/drivers/
+/dts/ksrc/linux-source-6.12/scripts/
+
+.DS_Store
+__pycache__/

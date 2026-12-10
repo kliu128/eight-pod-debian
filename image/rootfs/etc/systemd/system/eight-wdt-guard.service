@@ -1,0 +1,14 @@
+[Unit]
+Description=Eight Pod: hardware watchdog guard (hard limits; resets to the stock OS)
+DefaultDependencies=no
+After=eight-stage.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/eight-wdt-guard
+Restart=no
+KillMode=process
+OOMScoreAdjust=-1000
+
+[Install]
+WantedBy=sysinit.target

@@ -1,0 +1,195 @@
+#!/bin/sh
+# eight-handover: the last steps before "kexec -e". Shared by
+#   eight-return.sh    back to the stock kernel
+#   eight-kexec-menu   into the kernel the boot menu names
+#
+# A kernel must already be loaded (kexec -l). From here on nothing is undone and every
+# failure is a SoC reset (cold boot through U-Boot into the stock OS):
+#   1. board steps (MT8365 Eight Pod only): take WiFi/BT down, detach the SDIO function drivers
+#      and the SDIO host, unbind the pwrseq, pulse the MT7663 reset line and leave it high
+#   2. watchdog hand-over, armed all the way: kill eight-wdt-guard, wdt-arm, unbind the
+#      watchdog driver, MT8365 register check and one last pet through /dev/mem
+#   3. kexec -e
+# eight-wdt-guard resets the SoC if /run/eight-return.started is older than 120 s, which
+# covers this script until it kills the guard; after that the hardware watchdog does.
+#
+# Environment:
+#   EIGHT_HANDOVER_TAG      prefix of the messages (default: eight-handover)
+#   EIGHT_HANDOVER_NEXT     who takes the watchdog over next (default: "the next kernel")
+#   EIGHT_HANDOVER_NOWIFI   what a failed reset pulse means for the caller (message only)
+#   EIGHT_BOARD_STEPS       non-empty: run the board steps on any machine (tests)
+#   WIFI_MMC_DEV WIFI_RESET_CHIP WIFI_RESET_LINE MTK_GPIO_BASE MTK_WDT_BASE   board constants
+TAG=${EIGHT_HANDOVER_TAG:-eight-handover}
+NEXT=${EIGHT_HANDOVER_NEXT:-the next kernel}
+NOWIFI=${EIGHT_HANDOVER_NOWIFI:-$NEXT may come up without WiFi}
+
+say() {
+	echo "$TAG: $*"
+	echo "$TAG: $*" > /dev/kmsg 2> /dev/null
+}
+up() {
+	read -r _u _r < /proc/uptime
+	echo "${_u%%.*}"
+}
+# RAM log, if the image has one: keep the end of the kernel log (it has this script's progress
+# lines) in the reset-surviving RAM regions, so a hand-over that ends in a reset can be read from
+# the stock OS afterwards. Bounded to a few seconds.
+last_words() {
+	[ -x /usr/local/sbin/ramlog ] || return 0
+	# the periodic snapshot would overwrite these regions a few seconds later
+	pkill -STOP -f '/usr/local/sbin/eight-ramlog-snap' 2> /dev/null
+	dmesg 2> /dev/null | tail -n 1500 | gzip -c > /run/eight-handover.last.gz 2> /dev/null
+	timeout -k 1 4 /usr/local/sbin/ramlog write /run/eight-handover.last.gz 999999 f0 > /dev/null 2>&1
+}
+cold_reset() {
+	say "SoC reset ($*)"
+	last_words
+	echo b > /proc/sysrq-trigger
+	sleep 3
+	reboot -f
+	sleep 3
+	systemctl reboot --force --force
+	# Still alive: stop the guard so the watchdog stops being fed, and wait for it to bite.
+	pkill -KILL -f /usr/local/sbin/eight-wdt-guard
+	while :; do sleep 60; done
+}
+
+trap '' HUP PIPE TERM INT
+# the guard's 120 s limit on a return also bounds this hand-over
+[ -e /run/eight-return.started ] || up > /run/eight-return.started
+[ "$(cat /sys/kernel/kexec_loaded 2> /dev/null)" = 1 ] || cold_reset "hand-over without a loaded kernel"
+
+# Board steps (MT8365 Eight Pod only). kexec does not reset the MT7663 WiFi/BT
+# chip, and the next kernel cannot probe it unless it was hardware-reset:
+#   1. take the WiFi link and the interface down while the driver still runs, Bluetooth too
+#   2. detach the SDIO function drivers (mt7663s, btmtksdio), then the SDIO host
+#   3. release the pwrseq's hold on the reset line
+#   4. pulse the chip reset (GPIO126: low 200 ms, then high) and keep it HIGH -
+#      the stock kernel never drives that line during boot.
+# Step 1 is not optional. Unbinding the host under an associated, running mt7663s deadlocks in
+# the driver's removal (measured on the hub with 6.12: the unbind, NetworkManager, every "ip" and
+# "iw", and then "kexec -e" itself stay blocked until the watchdog resets the SoC).
+# A step that stays blocked in the kernel cannot be undone and would block "kexec -e" as well
+# (device_shutdown() takes every device lock), so it ends in a SoC reset at once, after the list
+# of blocked tasks has been put into the kernel log (and the RAM log).
+bg_wait() { # run "$@" in the background, wait at most ${BG_MAX:-10} s for it
+	"$@" &
+	_p=$!
+	_i=0
+	while kill -0 "$_p" 2> /dev/null; do
+		_i=$((_i + 1))
+		[ $_i -le $((${BG_MAX:-10} * 10)) ] || { say "still blocked after ${BG_MAX:-10} s: $*"; return 1; }
+		sleep 0.1
+	done
+	wait "$_p"
+}
+blocked() {
+	say "blocked: $*"
+	echo w > /proc/sysrq-trigger 2> /dev/null
+	sleep 1
+	cold_reset "$*"
+}
+unbind() { # $1 = driver dir, $2 = device; 0 = unbound (or was not bound)
+	[ -e "$1/$2" ] || return 0
+	bg_wait sh -c "echo '$2' > '$1/unbind'" && say "unbound $2 from $(basename "$1")"
+}
+if grep -qa 'mediatek,mt8365' /proc/device-tree/compatible 2> /dev/null || [ -n "${EIGHT_BOARD_STEPS:-}" ]; then
+	WMMC=${WIFI_MMC_DEV:-11250000.mmc}
+	for n in /sys/class/net/*; do
+		[ -e "$n/phy80211" ] || continue
+		case "$(readlink -f "$n/device" 2> /dev/null)" in */"$WMMC"/*) ;; *) continue ;; esac
+		w=$(basename "$n")
+		# a normal disconnect first (NetworkManager does not reconnect after it), then cfg80211's
+		if command -v nmcli > /dev/null 2>&1; then
+			bg_wait nmcli -w 6 device disconnect "$w" > /dev/null 2>&1 || say "nmcli disconnect $w: status $?"
+			bg_wait nmcli device set "$w" managed no > /dev/null 2>&1 || say "nmcli unmanage $w: status $?"
+		fi
+		if command -v iw > /dev/null 2>&1; then
+			bg_wait iw dev "$w" disconnect > /dev/null 2>&1
+			_j=0
+			while [ $_j -lt 30 ] && timeout 2 iw dev "$w" link 2> /dev/null | grep -q '^Connected'; do
+				_j=$((_j + 1))
+				sleep 0.1
+			done
+		fi
+		bg_wait ip link set "$w" down || blocked "$w could not be taken down"
+		say "$w disconnected and down"
+	done
+	if command -v rfkill > /dev/null 2>&1 && [ -n "$(ls /sys/class/bluetooth 2> /dev/null)" ]; then
+		bg_wait rfkill block bluetooth || say "WARNING: Bluetooth could not be powered down"
+	fi
+	sleep 0.3
+	for f in /sys/bus/sdio/devices/*; do
+		[ -L "$f/driver" ] || continue
+		case "$(readlink -f "$f")" in */"$WMMC"/*) ;; *) continue ;; esac
+		unbind "$(readlink -f "$f/driver")" "$(basename "$f")" || blocked "SDIO function $(basename "$f") could not be detached"
+	done
+	unbind /sys/bus/platform/drivers/mtk-msdc "$WMMC" || blocked "SDIO host $WMMC could not be unbound"
+	for d in /sys/bus/platform/drivers/pwrseq_simple/*; do
+		[ -L "$d" ] && { unbind /sys/bus/platform/drivers/pwrseq_simple "$(basename "$d")" || say "WARNING: $(basename "$d") still bound"; }
+	done
+	if bg_wait /usr/local/sbin/gpio-pulse "${WIFI_RESET_CHIP:-/dev/gpiochip0}" "${WIFI_RESET_LINE:-126}" 200 "${MTK_GPIO_BASE:-0x10005000}"; then
+		say "MT7663 reset pulsed, line left high"
+	else
+		say "WARNING: could not pulse the MT7663 reset line; $NOWIFI"
+	fi
+fi
+
+# CPU operating point. The next kernel inherits the CPU frequency and core voltage. The stock
+# kernel does not survive its early clock setup when started at a low-voltage point (measured on
+# the hub: kexec'd at the lowest point it dies at once, at the highest it boots), so pin every
+# cpufreq policy at its maximum. Without a cpufreq driver this is a no-op and the CPU still runs
+# at the point it was handed in at (the stock side pins the maximum before it starts this system).
+for p in /sys/devices/system/cpu/cpufreq/policy*; do
+	[ -w "$p/scaling_governor" ] || continue
+	echo performance > "$p/scaling_governor" 2> /dev/null
+done
+sleep 1
+say "cpu: $(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2> /dev/null || echo no-cpufreq) $(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq 2> /dev/null) kHz"
+
+# Watchdog hand-over, armed all the way. The next kernel must find the hardware watchdog
+# RUNNING when it probes it (a stock visit only ends by itself that way, and a menu kernel
+# that hangs is only reset that way), so anything short of that is a SoC reset.
+#   1. kill eight-wdt-guard: its descriptor closes without the magic byte, the watchdog keeps counting
+#   2. wdt-arm restarts the 31 s window and closes without the magic byte as well
+#   3. unbind the driver: removes its reboot notifier (which would stop the watchdog on kexec)
+#   4. MT8365: read the mode register (enable bit) and pet the watchdog one last time
+# The next kernel's driver then takes over a running watchdog.
+if [ -c /dev/watchdog0 ]; then
+	wdev=$(readlink -f /sys/class/watchdog/watchdog0/device 2> /dev/null)
+	pkill -KILL -f /usr/local/sbin/eight-wdt-guard
+	i=0
+	until out=$(/usr/local/sbin/wdt-arm /dev/watchdog0 31 2>&1); do
+		i=$((i + 1))
+		[ $i -le 40 ] || cold_reset "wdt-arm failed: $out"
+		sleep 0.2
+	done
+	say "$out"
+	# (rmmod is no use here: a watchdog taken over while running pins its module)
+	done_unbind=
+	if [ -n "$wdev" ] && [ -e "$wdev/driver/unbind" ]; then
+		echo "$(basename "$wdev")" > "$wdev/driver/unbind" && done_unbind=$(basename "$wdev")
+	else
+		# no device link in sysfs: look the device up under the known drivers
+		# (the emulated i6300esb's driver directory is called "i6300ESB timer")
+		for l in /sys/bus/platform/drivers/mtk-wdt/* /sys/bus/pci/drivers/i6300ESB*/*; do
+			[ -L "$l" ] && [ -e "$l/driver" ] || continue
+			echo "$(basename "$l")" > "$(dirname "$l")/unbind" && done_unbind=$(basename "$l")
+		done
+	fi
+	[ -n "$done_unbind" ] || cold_reset "watchdog driver could not be unbound"
+	[ ! -e /dev/watchdog0 ] || cold_reset "watchdog driver still bound"
+	say "watchdog armed, driver unbound from $done_unbind"
+fi
+if grep -qa 'mediatek,mt8365' /proc/device-tree/compatible 2> /dev/null; then
+	WB=${MTK_WDT_BASE:-0x10007000}
+	m=$(/usr/local/sbin/mmio32 "$WB" 2>&1) || cold_reset "cannot read the watchdog mode register: $m"
+	[ $((m & 1)) = 1 ] || cold_reset "watchdog is not armed (mode $m)"
+	/usr/local/sbin/mmio32 "$((WB + 8))" 0x1971 > /dev/null || cold_reset "cannot pet the watchdog"
+	say "watchdog mode $m: armed and petted, 31 s for $NEXT to take over"
+fi
+
+say "kexec -e"
+last_words
+kexec -e
+cold_reset "kexec -e returned"

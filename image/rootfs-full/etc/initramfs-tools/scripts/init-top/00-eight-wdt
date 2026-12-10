@@ -1,0 +1,48 @@
+#!/bin/sh
+# Eight Pod: take the hardware watchdog over before udev or anything else runs.
+# It arrives armed with at most 31 s left; once mtk_wdt is loaded the kernel pets it
+# (watchdog.open_timeout seconds at most) until eight-wdt-guard opens /dev/watchdog0.
+#
+# Kernel command line, tests only (same knobs as /init of the first-stage image):
+#   eight.testwdt=i6300esb|softdog    also load this watchdog driver
+#   eight.testwdtargs=<p=v>[,<p=v>]   module parameters for it
+PREREQ=""
+prereqs()
+{
+	echo "$PREREQ"
+}
+case $1 in
+prereqs)
+	prereqs
+	exit 0
+	;;
+esac
+
+say()
+{
+	echo "eight-initrd: $*"
+	echo "eight-initrd: $*" > /dev/kmsg 2> /dev/null || true
+}
+
+if /sbin/modprobe -q mtk_wdt 2> /dev/null; then say "mtk_wdt loaded"; else say "mtk_wdt not loaded (ignored)"; fi
+
+TESTWDT=
+TESTWDTARGS=
+# shellcheck disable=SC2013
+for x in $(cat /proc/cmdline); do
+	case $x in
+	eight.testwdt=*) TESTWDT=${x#eight.testwdt=} ;;
+	eight.testwdtargs=*) TESTWDTARGS=${x#eight.testwdtargs=} ;;
+	esac
+done
+case $TESTWDT in
+i6300esb | softdog)
+	OLDIFS=$IFS
+	IFS=,
+	# shellcheck disable=SC2086
+	set -- $TESTWDTARGS
+	IFS=$OLDIFS
+	/sbin/modprobe -q "$TESTWDT" "$@" && say "test watchdog $TESTWDT loaded ($*)"
+	;;
+esac
+exit 0

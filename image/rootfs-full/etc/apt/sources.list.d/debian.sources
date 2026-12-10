@@ -1,0 +1,14 @@
+# Eight Pod, full variant: the image itself is built from trixie main only (so the
+# kernel, its headers and linux-source-6.12 are the release versions), and these
+# sources make "apt update && apt dist-upgrade" pull the newer ones. Nothing is pinned.
+Types: deb
+URIs: http://deb.debian.org/debian
+Suites: trixie trixie-updates
+Components: main non-free-firmware
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+
+Types: deb
+URIs: http://security.debian.org/debian-security
+Suites: trixie-security
+Components: main non-free-firmware
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg

@@ -1,0 +1,29 @@
+#!/bin/sh
+# eight-hold            show the dead-man timer
+# eight-hold <minutes>  re-arm it: return to stock <minutes> from now
+# eight-hold off        disable it (net-health still returns to stock if the network dies)
+F=/run/eight-deadman.deadline
+now=$(cut -d. -f1 /proc/uptime)
+case "${1:-}" in
+'')
+	d=$(cat "$F" 2> /dev/null)
+	case "$d" in
+	off) echo "dead-man: off" ;;
+	'' | *[!0-9]*) echo "dead-man: not armed yet" ;;
+	*) echo "dead-man: returns to stock in $(((d - now) / 60))m$(((d - now) % 60))s (uptime ${now}s, deadline ${d}s)" ;;
+	esac
+	systemctl is-active --quiet deadman.service || echo "WARNING: deadman.service is not running"
+	;;
+off)
+	echo off > "$F"
+	echo "dead-man: off"
+	;;
+*[!0-9]*)
+	echo "usage: eight-hold [minutes|off]" >&2
+	exit 2
+	;;
+*)
+	echo $((now + $1 * 60)) > "$F"
+	echo "dead-man: returns to stock in $1 min"
+	;;
+esac

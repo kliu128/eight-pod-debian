@@ -1,0 +1,104 @@
+#!/bin/sh
+# /init of the Eight Pod RAM image.
+#   1. take over the hardware watchdog (mtk_wdt) before anything else
+#   2. loop-mount /rootfs.squashfs, put a tmpfs overlay on top
+#   3. hand /eight-stage (from the cpio appended on the device) to the new root,
+#      and copy /eight-root (same cpio, optional) over the new root
+#   4. switch_root into systemd
+# Any failure: say why, then reboot (cold boot lands in the stock OS).
+#
+# Kernel command line knobs:
+#   eight.rwsize=<tmpfs size>   size of the writable overlay (default 3G)
+#   eight.testwdt=<module>      tests only: also insmod this watchdog driver
+#   eight.testwdtargs=<p=v>     tests only: one module parameter for it
+#   eight.break                 tests only: drop to a shell instead of switch_root
+export PATH=/bin
+M=/lib/modules-early
+
+say() {
+	echo "eight-init: $*"
+	echo "eight-init: $*" > /dev/kmsg 2> /dev/null
+}
+
+die() {
+	say "FATAL: $*"
+	say "rebooting in 5 s"
+	sleep 5
+	reboot -f
+	sleep 10
+	echo b > /proc/sysrq-trigger
+	while :; do sleep 60; done
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev || die "cannot mount devtmpfs"
+
+# 1. watchdog first. If the bootloader/previous kernel left it running the
+#    driver takes it over (WDOG_HW_RUNNING) and the kernel pets it until systemd does.
+if insmod $M/mtk_wdt.ko 2> /dev/null; then say "mtk_wdt loaded"; else say "mtk_wdt not loaded (ignored)"; fi
+
+RWSIZE=3G
+TESTWDT=
+TESTWDTARGS=
+BREAK=
+for a in $(cat /proc/cmdline); do
+	case "$a" in
+	eight.rwsize=*) RWSIZE=${a#eight.rwsize=} ;;
+	eight.testwdt=*) TESTWDT=${a#eight.testwdt=} ;;
+	eight.testwdtargs=*) TESTWDTARGS=${a#eight.testwdtargs=} ;;
+	eight.break) BREAK=1 ;;
+	esac
+done
+if [ -n "$TESTWDT" ] && [ -f "$M/$TESTWDT.ko" ]; then
+	insmod "$M/$TESTWDT.ko" $TESTWDTARGS && say "test watchdog $TESTWDT loaded ($TESTWDTARGS)"
+fi
+
+# 2. modules needed to mount the root (loop, squashfs, overlay and their deps)
+while read -r m; do
+	[ -n "$m" ] || continue
+	insmod "$M/$m" || say "insmod $m failed"
+done < $M/order
+
+mkdir -p /mnt/ro /mnt/rw /newroot
+mount -t squashfs -o loop,ro /rootfs.squashfs /mnt/ro || die "cannot mount rootfs.squashfs"
+mount -t tmpfs -o "size=$RWSIZE,mode=0755" tmpfs /mnt/rw || die "cannot mount overlay tmpfs"
+mkdir -p /mnt/rw/upper /mnt/rw/work
+mount -t overlay -o lowerdir=/mnt/ro,upperdir=/mnt/rw/upper,workdir=/mnt/rw/work overlay /newroot ||
+	die "cannot mount overlay root"
+[ -x /newroot/sbin/init ] || [ -L /newroot/sbin/init ] || die "no /sbin/init in the root filesystem"
+
+# 3. staged credentials/config
+if [ -d /eight-stage ]; then
+	mkdir -p /newroot/eight-stage
+	if cp -a /eight-stage/. /newroot/eight-stage/; then
+		rm -rf /eight-stage
+		say "moved /eight-stage into the root filesystem"
+	else
+		say "WARNING: copying /eight-stage failed"
+	fi
+else
+	say "no /eight-stage in the initramfs"
+fi
+
+# 3b. optional file overlay from the staged cpio: /eight-root/<path> replaces <path> in the root
+if [ -d /eight-root ]; then
+	if cp -a /eight-root/. /newroot/; then
+		say "applied /eight-root overlay: $(cd /eight-root && find . -type f | tr '\n' ' ')"
+		rm -rf /eight-root
+	else
+		say "WARNING: applying /eight-root failed"
+	fi
+fi
+
+if [ -n "$BREAK" ]; then
+	say "eight.break: starting a shell"
+	exec sh
+fi
+
+# 4. go
+mount -o move /proc /newroot/proc
+mount -o move /sys /newroot/sys
+mount -o move /dev /newroot/dev
+exec switch_root /newroot /sbin/init
+die "switch_root failed"

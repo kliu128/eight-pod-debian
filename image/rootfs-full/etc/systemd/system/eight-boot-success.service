@@ -1,0 +1,8 @@
+[Unit]
+Description=Eight Pod: mark this boot good for U-Boot (network health heartbeat seen)
+ConditionPathExists=/run/eight-net-ok
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/eight-boot-trial success

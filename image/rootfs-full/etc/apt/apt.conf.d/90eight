@@ -1,0 +1,3 @@
+// Eight Pod: nobody is at the console. Never stop an upgrade to ask about a
+// configuration file: keep the local version unless the package default applies.
+Dpkg::Options { "--force-confdef"; "--force-confold"; };

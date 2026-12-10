@@ -1,0 +1,14 @@
+[Unit]
+Description=Eight Pod RAM test: log snapshots in reset-surviving RAM
+DefaultDependencies=no
+After=systemd-journald.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/eight-ramlog-snap loop
+Restart=always
+RestartSec=5
+KillMode=process
+
+[Install]
+WantedBy=sysinit.target

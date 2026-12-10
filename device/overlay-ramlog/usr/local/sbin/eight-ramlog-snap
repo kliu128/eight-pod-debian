@@ -1,0 +1,58 @@
+#!/bin/sh
+# eight-ramlog-snap [loop]: write a snapshot of the system state and logs into the reserved RAM
+# log regions (ramlog). The regions survive a SoC reset, so whatever resets this RAM system
+# (watchdog, guard, failed return) the last snapshot can be read from a stock kexec visit.
+# Nothing here touches flash. "loop": first snapshot at once, then every 20 s.
+W=/run/eight-ramlog
+mkdir -p "$W"
+sect() {
+	echo "===== $* ====="
+	timeout -k 1 5 "$@" 2>&1
+	echo
+}
+snap() {
+	seq=$(($(cat "$W/seq" 2> /dev/null || echo 0) + 1))
+	echo "$seq" > "$W/seq"
+	{
+		echo "eight-ramlog snapshot seq=$seq uptime=$(cut -d' ' -f1 /proc/uptime)s date=$(date -u +%FT%TZ) kernel=$(uname -r)"
+		echo "cmdline=$(cat /proc/cmdline)"
+		echo "model=$(tr -d '\0' < /proc/device-tree/model 2> /dev/null)"
+		echo "net=$(ls /sys/class/net 2> /dev/null | tr '\n' ' ') phy=$(ls /sys/class/ieee80211 2> /dev/null | tr '\n' ' ') hci=$(ls /sys/class/bluetooth 2> /dev/null | tr '\n' ' ')"
+		echo "sdio=$(ls /sys/bus/sdio/devices 2> /dev/null | tr '\n' ' ') mmc=$(ls /sys/bus/mmc/devices 2> /dev/null | tr '\n' ' ') hosts=$(ls /sys/class/mmc_host 2> /dev/null | tr '\n' ' ')"
+		echo "watchdog=$(ls /dev/watchdog* 2> /dev/null | tr '\n' ' ') deadline=$(cat /run/eight-deadman.deadline 2> /dev/null) net-ok=$(cat /run/eight-net-ok 2> /dev/null) return-started=$(cat /run/eight-return.started 2> /dev/null)"
+		echo
+		sect dmesg
+		sect cat /sys/kernel/debug/devices_deferred
+		sect sh -c 'for d in /sys/bus/sdio/devices/* /sys/bus/mmc/devices/*; do [ -e "$d" ] && echo "$d: $(tr "\n" " " < "$d/uevent")"; done'
+		sect lsmod
+		sect sh -c 'd=/sys/bus/platform/devices/11250000.mmc; r=$(cat $d/power/runtime_status 2> /dev/null); echo "msdc2 runtime=$r"; cat /sys/kernel/debug/mmc2/ios 2> /dev/null; if [ "$r" = active ]; then for o in 0 4 8 c 10 14 30 34 38 3c 40 44 48 4c 50 58 60 64 90 94 98 9c b0 b4 b8 188 208 20c 21c 220 224 228; do printf "%s=%s " $o "$(/usr/local/sbin/mmio32 $((0x11250000 + 0x$o)))"; done; echo; for o in 0 4 8 c; do printf "top%s=%s " $o "$(/usr/local/sbin/mmio32 $((0x11c60000 + 0x$o)))"; done; echo; fi'
+		sect grep -E "CPU0|mmc|msdc|sdio" /proc/interrupts
+		sect sh -c 'cat /sys/kernel/debug/gpio | grep -E "gpiochip|gpio-(74|87|126) "'
+		sect sh -c 'grep -E "^ *(vemc|vio18|vmc|vmch|vcn|vproc|vsram|vcore)|regulator +use" /sys/kernel/debug/regulator/regulator_summary'
+		sect systemctl --no-pager --failed
+		sect systemctl --no-pager list-jobs
+		sect journalctl -b --no-pager -o short-monotonic -n 1200
+		sect ip -br addr
+		sect ip route
+		sect rfkill
+		sect iw dev
+		sect nmcli general status
+		sect nmcli device status
+		sect nmcli -f NAME,TYPE,DEVICE,STATE connection show
+		sect /opt/tailscale/tailscale status
+		sect ps -eo pid,etimes,stat,args --sort=pid
+		echo "===== end of snapshot ====="
+	} > "$W/log.txt" 2>&1
+	gzip -6 -c "$W/log.txt" > "$W/log.gz"
+	# a region holds 2 MiB minus the header
+	if [ "$(stat -c %s "$W/log.gz")" -gt 2000000 ]; then head -c 3000000 "$W/log.txt" | gzip -6 -c > "$W/log.gz"; fi
+	/usr/local/sbin/ramlog write "$W/log.gz" "$seq"
+}
+mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug 2> /dev/null
+if [ "${1:-}" = loop ]; then
+	while :; do
+		snap
+		sleep 20
+	done
+fi
+snap
