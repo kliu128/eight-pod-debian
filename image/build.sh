@@ -8,7 +8,8 @@
 #
 #   VARIANT=full image/build.sh   the upgrade-drill image: apt sources (trixie, -updates,
 #                             -security), dkms + linux-headers + linux-source-6.12 +
-#                             mt7663s-dkms (the module is built by DKMS in the image),
+#                             mt7663s-dkms + mt76-reorder-fix-dkms (the modules are built by
+#                             DKMS in the image),
 #                             squashfs-tools and the drill scripts of image/rootfs-full/.
 #                             Output: build-full/ (never build/).
 #   OUT_DIR=<dir> image/build.sh  write the artifacts to <dir> (relative to the project)

@@ -1,0 +1,29 @@
+Source: mt76-reorder-fix-dkms
+Section: kernel
+Priority: optional
+Maintainer: eight-pod-debian local packages <root@localhost>
+Build-Depends: debhelper-compat (= 13), dh-sequence-dkms
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+
+Package: mt76-reorder-fix-dkms
+Architecture: all
+Depends: ${misc:Depends},
+         linux-headers-arm64 | linux-headers-generic,
+         linux-source | linux-source-6.12,
+         xz-utils
+Description: mt76 WiFi core module with the SDIO/USB receive reorder fix (DKMS)
+ Kernels built with CONFIG_NET_MEDIATEK_SOC_WED, such as Debian's arm64
+ kernels, make mt76 skip its receive reorder buffer on SDIO and USB devices
+ whenever a word of the device's own bus state is non-zero: the test for an
+ active WED offload device in mt76_rx_poll_complete() reads the MMIO member
+ of a union on every bus.  Retransmitted frames then reach TCP out of order
+ and downloads collapse to a fraction of the link rate.
+ .
+ This package rebuilds mt76.ko with DKMS from the linux-source-X.Y package of
+ the same upstream version as each kernel, with that test limited to MMIO
+ devices, and installs it in updates/dkms in place of the module of the
+ linux-image package, which DKMS keeps and puts back when this package is
+ removed.  It contains no driver source.  A rebuilt module is only installed
+ if it exports the same symbols with the same CRCs as the one it replaces;
+ if a build fails, the kernel keeps Debian's module.

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: ISC
+#
+# kbuild makefile for building the in-tree module mt76
+# (drivers/net/wireless/mediatek/mt76, CONFIG_MT76_CORE) out of tree.
+#
+# The *.c and *.h files and mt76-objs.mk do not ship with this package:
+# dkms-pre-build.sh creates them from the source of exactly the kernel being
+# built for.  mt76-objs.mk holds that kernel's own lines for the mt76 object
+# list ("mt76-y := ...", "mt76-$(CONFIG_PCI) += pci.o", ...) and for
+# CFLAGS_trace.o, so the module is made of the same objects as Debian's.
+
+include $(src)/mt76-objs.mk
+
+obj-m += mt76.o

@@ -1,0 +1,10 @@
+[Unit]
+Description=Eight Pod: wait for this boot to count as good (/run/eight-boot-healthy)
+ConditionPathExists=/etc/eight-installed
+
+[Path]
+PathExists=/run/eight-boot-healthy
+Unit=eight-mt76-trial-proven.service
+
+[Install]
+WantedBy=multi-user.target

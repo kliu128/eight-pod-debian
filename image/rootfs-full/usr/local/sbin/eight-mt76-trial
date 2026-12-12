@@ -1,0 +1,166 @@
+#!/bin/sh
+# eight-mt76-trial: make the first boot with a rebuilt mt76.ko a trial.
+#
+# mt76.ko is the core of the WiFi driver, and the hub is reachable over WiFi only. The package
+# mt76-reorder-fix-dkms replaces Debian's mt76.ko, for every kernel it can be built for, with one
+# that has two receive fixes. A rebuilt module that does not work would cost three boots
+# without a network (10 minutes each) before U-Boot goes back to the stock OS, and then a repair
+# from there. With this script it costs one boot:
+#
+#   check   eight-mt76-trial.service, before eight-sdio-fixup loads the WiFi drivers.
+#           - no rebuilt mt76.ko for the running kernel, or this very file is proven: nothing to
+#             do (another build of it, from a newer package, is on trial again)
+#           - mt76 is loaded already (the package was installed in this boot, the drivers are
+#             being loaded a second time): nothing to do, the trial starts with the next boot
+#           - first boot with it: note "trying-<release>" (this boot's id and the checksum of
+#             the module file) and go on
+#           - "trying-<release>" of an earlier boot is there: that boot with the rebuilt module never
+#             counted as good (no network, a crash, a reset, or a reboot before the mark). Put
+#             Debian's module back (dkms unbuild), write "disabled-<release>" so that DKMS
+#             leaves this kernel alone from now on (dkms.conf), and go on with Debian's module.
+#   proven  eight-mt76-trial-proven.path, once eight-boot-health counts this boot as good:
+#           if the rebuilt module is the one loaded, "trying" becomes "proven-<release>".
+#   retry   forget "disabled" for the running kernel and install the rebuilt module again; the
+#           next boot is a trial.
+#   status  what is installed, loaded and recorded.
+#
+# State: /var/lib/mt76-reorder-fix-dkms (shared with the package). The loaded module is told
+# apart by its taint: the rebuilt one is out of tree ("O" in /sys/module/mt76/taint).
+# While DKMS has the rebuilt module installed it keeps Debian's in
+# /var/lib/dkms/mt76-reorder-fix/original_module/<release>/<arch>/ and puts it back on removal.
+PKG=mt76-reorder-fix
+S=${EIGHT_MT76_STATE:-/var/lib/mt76-reorder-fix-dkms}
+REL=${EIGHT_MT76_REL:-$(uname -r)}
+TAINT=${EIGHT_MT76_TAINT_FILE:-/sys/module/mt76/taint}
+GOOD=${EIGHT_MT76_GOOD_FILE:-/run/eight-boot-healthy}
+BOOT=${EIGHT_MT76_BOOT_ID:-$(cat /proc/sys/kernel/random/boot_id 2> /dev/null)}
+TREE=/lib/modules/$REL/kernel/drivers/net/wireless/mediatek/mt76
+
+say() {
+	echo "eight-mt76-trial: $*"
+	echo "eight-mt76-trial: $*" > /dev/kmsg 2> /dev/null || true
+}
+rebuilt() { ls "/lib/modules/$REL/updates/dkms/mt76.ko"* 2> /dev/null | head -n 1; }
+# checksum of the rebuilt module file; markers carry it in their second line
+sum() { sha256sum "$(rebuilt)" 2> /dev/null | cut -d' ' -f1; }
+original() { ls "$TREE/mt76.ko"* 2> /dev/null | head -n 1; }
+archived() { ls "/var/lib/dkms/$PKG/original_module/$REL"/*/mt76.ko* 2> /dev/null | head -n 1; }
+version() { dkms status "$PKG" -k "$REL" 2> /dev/null | sed -n "s#^$PKG/\([^,:]*\).*#\1#p" | head -n 1; }
+found() { modinfo -k "$REL" -F filename mt76 2> /dev/null; }
+loaded() {
+	[ -e "$TAINT" ] || { echo "not loaded"; return; }
+	case "$(cat "$TAINT")" in
+	*O*) echo "the rebuilt one (out of tree)" ;;
+	*) echo "Debian's" ;;
+	esac
+}
+
+revert() {
+	v=$(version)
+	# first, so that nothing builds it again for this kernel (dkms.conf)
+	: > "$S/disabled-$REL"
+	# unbuild, not uninstall: a module that is still built would be installed again by the
+	# next "dkms autoinstall" without a look at dkms.conf
+	if [ -n "$v" ]; then
+		dkms unbuild "$PKG/$v" -k "$REL" 2>&1 | sed 's/^/eight-mt76-trial: dkms: /'
+	fi
+	# whatever dkms did, the result is what counts: Debian's module in the kernel's tree and
+	# nothing in updates/
+	if [ -z "$(original)" ]; then
+		a=$(archived)
+		if [ -n "$a" ] && mkdir -p "$TREE" && cp -p "$a" "$TREE/"; then
+			say "put $a back in $TREE by hand"
+		fi
+	fi
+	if [ -z "$(original)" ]; then
+		say "ERROR: Debian's mt76.ko for $REL is neither in $TREE nor in the DKMS archive; the rebuilt module stays"
+		return 1
+	fi
+	if [ -n "$(rebuilt)" ]; then
+		rm -f "/lib/modules/$REL/updates/dkms/mt76.ko"*
+		say "removed the rebuilt module from updates/dkms by hand"
+	fi
+	depmod "$REL"
+	case "$(found)" in
+	"$TREE"/*) return 0 ;;
+	esac
+	say "ERROR: after the revert modinfo finds '$(found)'"
+	return 1
+}
+
+mkdir -p "$S" 2> /dev/null
+case "${1:-}" in
+check)
+	# markers of kernels that are gone
+	for f in "$S"/trying-* "$S"/proven-* "$S"/disabled-*; do
+		[ -e "$f" ] || continue
+		k=${f##*/}
+		k=${k#*-}
+		[ -d "/lib/modules/$k" ] || rm -f "$f"
+	done
+	if [ -z "$(rebuilt)" ]; then
+		[ ! -e "$S/disabled-$REL" ] || say "the rebuilt mt76.ko is disabled for $REL after a failed trial ('eight-mt76-trial retry' tries again)"
+		rm -f "$S/trying-$REL"
+		exit 0
+	fi
+	if [ -e "$S/proven-$REL" ]; then
+		[ "$(sed -n 2p "$S/proven-$REL" 2> /dev/null)" != "$(sum)" ] || exit 0
+		say "the rebuilt mt76.ko for $REL is not the file that was proven: it is on trial again"
+		rm -f "$S/proven-$REL"
+	fi
+	if [ -e "$S/trying-$REL" ]; then
+		# asked again in the boot that is on trial: nothing new
+		[ "$(sed -n 1p "$S/trying-$REL" 2> /dev/null)" != "$BOOT" ] || exit 0
+		say "an earlier boot with the rebuilt mt76.ko for $REL never counted as good: going back to Debian's module"
+		if revert; then
+			rm -f "$S/trying-$REL"
+			say "Debian's mt76.ko is back for $REL ($(found)); the rebuilt one is disabled for this kernel"
+		else
+			say "could not go back; this boot uses whatever modprobe finds: $(found)"
+		fi
+	elif [ -e "$TAINT" ]; then
+		say "mt76 is loaded already ($(loaded)): the trial of the rebuilt module starts with the next boot"
+	else
+		{ echo "$BOOT"; sum; } > "$S/.trying-$REL" && mv -f "$S/.trying-$REL" "$S/trying-$REL" && sync
+		say "first boot with the rebuilt mt76.ko for $REL ($(rebuilt)): on trial until the boot counts as good"
+	fi
+	;;
+proven)
+	[ -e "$S/trying-$REL" ] || exit 0
+	[ "$(sed -n 1p "$S/trying-$REL" 2> /dev/null)" = "$BOOT" ] || exit 0
+	if [ ! -e "$GOOD" ]; then
+		say "this boot does not count as good yet"
+		exit 1
+	fi
+	case "$(cat "$TAINT" 2> /dev/null)" in
+	*O*)
+		mv -f "$S/trying-$REL" "$S/proven-$REL" && sync
+		say "the rebuilt mt76.ko is proven for $REL: this boot counts as good with it"
+		;;
+	*)
+		say "this boot counts as good, but the loaded mt76 is not the rebuilt one; the trial stays open"
+		;;
+	esac
+	;;
+retry)
+	rm -f "$S/disabled-$REL" "$S/trying-$REL" "$S/proven-$REL"
+	v=$(dkms status "$PKG" 2> /dev/null | sed -n "s#^$PKG/\([^,:]*\).*#\1#p" | head -n 1)
+	[ -n "$v" ] || { say "the DKMS package $PKG is not installed"; exit 1; }
+	dkms install "$PKG/$v" -k "$REL" || { say "dkms install failed"; exit 1; }
+	say "rebuilt mt76.ko installed for $REL ($(found)); the next boot is a trial"
+	;;
+status)
+	echo "kernel $REL"
+	echo "  modprobe would load: $(found)"
+	echo "  rebuilt module:      $(rebuilt || true)$([ -n "$(rebuilt)" ] || echo none)"
+	echo "  loaded mt76:         $(loaded)"
+	echo "  dkms:                $(dkms status "$PKG" 2> /dev/null | tr '\n' ';')"
+	for f in "$S"/trying-* "$S"/proven-* "$S"/disabled-*; do [ -e "$f" ] && echo "  marker:              ${f##*/}"; done
+	exit 0
+	;;
+*)
+	echo "usage: eight-mt76-trial check|proven|retry|status" >&2
+	exit 2
+	;;
+esac
+exit 0

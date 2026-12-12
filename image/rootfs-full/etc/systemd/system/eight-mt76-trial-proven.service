@@ -1,0 +1,8 @@
+[Unit]
+Description=Eight Pod: the rebuilt mt76 WiFi core module has proven itself in this boot
+ConditionPathExists=/run/eight-boot-healthy
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/eight-mt76-trial proven

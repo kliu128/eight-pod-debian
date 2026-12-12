@@ -1,0 +1,16 @@
+mt76-reorder-fix-dkms (1.1) unstable; urgency=medium
+
+  * Second receive fix: a beacon or probe response between two subframes of
+    an A-MSDU (SDIO and USB have one receive stream) no longer ends the A-MSDU
+    in mt76_rx_release_burst.  The rest of the A-MSDU used to be dropped by
+    the reorder buffer as old, a few times a second under load.
+
+ -- eight-pod-debian local packages <root@localhost>  Sat, 12 Dec 2026 21:00:00 +0000
+
+mt76-reorder-fix-dkms (1.0) unstable; urgency=medium
+
+  * Initial package: rebuild mt76.ko for Debian kernels from the matching
+    linux-source-X.Y tarball with the receive reorder fix for SDIO and USB
+    devices (mt76_rx_poll_complete tested the MMIO WED device on every bus).
+
+ -- eight-pod-debian local packages <root@localhost>  Sat, 12 Dec 2026 19:00:00 +0000

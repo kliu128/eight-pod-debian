@@ -8,7 +8,8 @@
 #                 installer and its helpers are put into the image)
 # Environment:
 #   VARIANT=lean|full   lean: the test image. full: the upgrade-drill image (apt sources,
-#                       dkms + headers + linux-source + mt7663s-dkms, image/rootfs-full/)
+#                       dkms + headers + linux-source + mt7663s-dkms + mt76-reorder-fix-dkms,
+#                       image/rootfs-full/)
 #   WORK_TAG            suffix of the work directory /cache/work<tag> (one per output dir)
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C
@@ -38,6 +39,8 @@ initramfs-tools linux-image-arm64"
 # installed on top of the cached base, so adding one does not rebuild the base.
 PKGS_FULL="dkms linux-headers-arm64 linux-source-6.12 squashfs-tools"
 DKMS_DEB=$(ls "$IN"/debs/mt7663s-dkms_*_all.deb 2> /dev/null | tail -n 1 || true)
+# mt76.ko with the receive reorder fix (dkms/mt76-reorder-fix-dkms)
+FIX_DEB=$(ls "$IN"/debs/mt76-reorder-fix-dkms_*_all.deb 2> /dev/null | tail -n 1 || true)
 
 DPKGOPTS=(
 	'path-exclude=/usr/share/man/*'
@@ -68,8 +71,9 @@ log "variant $VARIANT, work directory $WORK"
 # Building a new one only removes older ones of the same variant.
 if [ "$VARIANT" = full ]; then
 	[ -n "$DKMS_DEB" ] || { echo "VARIANT=full needs build/debs/mt7663s-dkms_*_all.deb (dkms/build-deb.sh)" >&2; exit 1; }
+	[ -n "$FIX_DEB" ] || { echo "VARIANT=full needs build/debs/mt76-reorder-fix-dkms_*_all.deb (dkms/build-deb.sh)" >&2; exit 1; }
 	INCLUDE="$PKGS $PKGS_FULL"
-	KEY=$( (echo "$SUITE $MIRROR $COMPONENTS $INCLUDE u-boot-menu full v1 $(sha256sum < "$DKMS_DEB")"; printf '%s\n' "${DPKGOPTS[@]}") | sha256sum | cut -c1-16)
+	KEY=$( (echo "$SUITE $MIRROR $COMPONENTS $INCLUDE u-boot-menu full v2 $(sha256sum < "$DKMS_DEB") $(sha256sum < "$FIX_DEB")"; printf '%s\n' "${DPKGOPTS[@]}") | sha256sum | cut -c1-16)
 	BASEPFX=base-full-
 else
 	INCLUDE=$PKGS
@@ -91,12 +95,15 @@ if [ ! -f "$BASE" ] || [ ! -s "$BASE" ]; then
 	if [ "$VARIANT" = full ]; then
 		# mt7663s-dkms: its postinst builds the module for the image kernel with DKMS
 		# (PRE_BUILD takes the sources from /usr/src/linux-source-6.12.tar.xz)
+		# mt76-reorder-fix-dkms: the same for mt76.ko with the receive reorder fix
 		install -m 0644 "$DKMS_DEB" "$WORK/mt7663s-dkms.deb"
+		install -m 0644 "$FIX_DEB" "$WORK/mt76-reorder-fix-dkms.deb"
 		args+=(
-			"--customize-hook=copy-in $WORK/mt7663s-dkms.deb /tmp"
-			'--customize-hook=chroot "$1" apt-get install -y --no-install-recommends /tmp/mt7663s-dkms.deb'
-			'--customize-hook=rm -f "$1/tmp/mt7663s-dkms.deb"'
-			'--customize-hook=chroot "$1" dkms status'
+			"--customize-hook=copy-in $WORK/mt7663s-dkms.deb $WORK/mt76-reorder-fix-dkms.deb /tmp"
+			'--customize-hook=chroot "$1" apt-get install -y --no-install-recommends /tmp/mt7663s-dkms.deb /tmp/mt76-reorder-fix-dkms.deb'
+			'--customize-hook=rm -f "$1/tmp/mt7663s-dkms.deb" "$1/tmp/mt76-reorder-fix-dkms.deb"'
+			# "dkms status" can exit 1 with nothing wrong when a module replaces one of the kernel
+			'--customize-hook=chroot "$1" dkms status || true'
 		)
 	fi
 	# shellcheck disable=SC2086
@@ -277,7 +284,7 @@ sc() { chroot "$ROOT" systemctl "$@" 2>&1 | sed 's/^/    /' || true; }
 log "enabling/masking units"
 sc enable eight-stage.service eight-wdt-guard.service deadman.service net-health.service tailscaled.service eight-stage-post.service eight-sdio-fixup.service eight-uart-unhold.service
 sc enable ssh.service NetworkManager.service systemd-timesyncd.service
-[ "$VARIANT" != full ] || sc enable eight-boot-success.path
+[ "$VARIANT" != full ] || sc enable eight-boot-success.path eight-mt76-trial-proven.path
 sc mask serial-getty@.service getty@.service console-getty.service \
 	NetworkManager-wait-online.service systemd-networkd-wait-online.service \
 	systemd-firstboot.service apt-daily.timer apt-daily-upgrade.timer \
@@ -290,7 +297,13 @@ if [ "$VARIANT" = full ]; then
 	# built by DKMS in the base rootfs (mt7663s-dkms postinst), not the prebuilt one
 	MOD=$(ls "$ROOT/lib/modules/$REL/updates/dkms"/mt7663s.ko* 2> /dev/null | head -n 1 || true)
 	[ -n "$MOD" ] || { echo "full variant: DKMS did not install mt7663s for $REL" >&2; chroot "$ROOT" dkms status >&2 || true; exit 1; }
-	log "mt7663s built by DKMS: ${MOD#"$ROOT"} ($(chroot "$ROOT" dkms status | tr '\n' ';'))"
+	log "mt7663s built by DKMS: ${MOD#"$ROOT"} ($(chroot "$ROOT" dkms status | tr '\n' ';' || true))"
+	# the core module with the receive reorder fix must be the one modprobe finds
+	FIXMOD=$(ls "$ROOT/lib/modules/$REL/updates/dkms"/mt76.ko* 2> /dev/null | head -n 1 || true)
+	[ -n "$FIXMOD" ] || { echo "full variant: DKMS did not install the rebuilt mt76 for $REL" >&2; chroot "$ROOT" dkms status >&2 || true; exit 1; }
+	[ "$(chroot "$ROOT" modinfo -k "$REL" -F filename mt76)" = "${FIXMOD#"$ROOT"}" ] ||
+		{ echo "full variant: modinfo does not find the rebuilt mt76 for $REL" >&2; exit 1; }
+	log "mt76 rebuilt by DKMS: ${FIXMOD#"$ROOT"} ($(cat "$ROOT"/var/lib/dkms/mt76-reorder-fix/*/"$REL"/*/log/make.log 2> /dev/null | sed -n 's/^mt76-reorder-fix: fix //p' | head -n 1))"
 	HAVE_MT7663S="yes (DKMS)"
 else
 	MOD=$(ls "$IN/modules/$REL"/mt7663s.ko* 2> /dev/null | head -n 1 || true)
@@ -537,8 +550,8 @@ sha() { sha256sum "$1" | cut -d' ' -f1; }
 	if [ "$VARIANT" = full ]; then
 		echo "full variant (upgrade drill):"
 		echo "  apt sources: trixie, trixie-updates, trixie-security (main non-free-firmware), nothing pinned"
-		echo "  added packages: $PKGS_FULL $(basename "$DKMS_DEB")"
-		echo "  dkms status: $(chroot "$ROOT" dkms status | tr '\n' ';')"
+		echo "  added packages: $PKGS_FULL $(basename "$DKMS_DEB") $(basename "$FIX_DEB")"
+		echo "  dkms status: $(chroot "$ROOT" dkms status | tr '\n' ';' || true)"
 		echo "  Debian initrd: $INITRD_INFO"
 		echo "  $(echo "$GUARD_OUT" | tail -n 1)"
 		echo "  extra packages (image/packages.d): $EXTRA_PKGS"

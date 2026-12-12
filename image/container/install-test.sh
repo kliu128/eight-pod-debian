@@ -860,6 +860,7 @@ assert len(a)==len(b) and 0<len(d)<=5 and max(d)<0x1000, d"
 		echo "$newrel" > "$D/newrel"
 		expect "two kernels installed: $REL and $newrel" test "$(echo "$kernels" | wc -w)" = 2
 		expect "DKMS built mt7663s for $newrel" sh -c "ls $T/lib/modules/$newrel/updates/dkms/mt7663s.ko*"
+		expect "DKMS built mt76 with the reorder fix for $newrel" sh -c "ls $T/lib/modules/$newrel/updates/dkms/mt76.ko* && grep -q '^mt76-reorder-fix: fix applied' $T/var/lib/dkms/mt76-reorder-fix/*/$newrel/*/log/make.log"
 		expect "Debian menu: default l0 = $newrel" sh -c "grep -q '^default l0' $T/boot/extlinux/extlinux.conf && grep -A3 '^label l0' $T/boot/extlinux/extlinux.conf | grep -q \"vmlinuz-$newrel\""
 		local san
 		san=$(printf '%s' "$newrel" | tr -c 'A-Za-z0-9._-' '_')

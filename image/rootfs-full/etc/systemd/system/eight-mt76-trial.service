@@ -1,0 +1,11 @@
+[Unit]
+Description=Eight Pod: trial boot of the rebuilt mt76 WiFi core module (before the drivers load)
+Documentation=file:/usr/local/sbin/eight-mt76-trial
+After=local-fs.target systemd-remount-fs.service
+Before=eight-sdio-fixup.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=180
+ExecStart=/usr/local/sbin/eight-mt76-trial check

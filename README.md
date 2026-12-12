@@ -28,6 +28,14 @@ Installed and running on one real hub since 2026-12-12 (UTC):
 6. Reboots: a normal reboot, a hard reset without shutdown and a hardware-watchdog reset all
    came back on Debian. `to-stock.sh` and `to-debian.sh` switch between the two systems. A
    test kernel in slot b that never marked itself healthy ended on stock by itself.
+7. `apt upgrade` on the installed hub: kernel 6.12.117 to 6.12.121 with 26 other packages.
+   DKMS rebuilt the WiFi module, `eight-boot-sync` wrote the new FIT image and the menu (new
+   kernel, old kernel, stock), and the hub rebooted into the new kernel through U-Boot and
+   was marked healthy. Both sides were heating at the time and carried on across the reboot.
+8. WiFi receive: a download to the hub used to fall from 15-30 MB/s to about 0.5 MB/s within
+   seconds. Two bugs in the kernel's `mt76` driver caused it; with a DKMS package that rebuilds
+   `mt76.ko` with both fixed, the same download holds 22.8 MB/s over 30 s. See the table below
+   and `dkms/README.md`.
 
 The fifth boot of the installed system numbered the serial ports differently, and frank, which
 opens them by name, wrote the sensor MCU's firmware image to the "frozen" MCU (pumps and TECs).
@@ -41,9 +49,7 @@ Not covered:
 - a power cycle (every restart so far was a reset; nobody was at the device);
 - Bluetooth (the driver loads; nothing was paired);
 - priming under Debian (the test has an option for it; not run);
-- `restore-stock.sh --yes` (writing the backup images back) - its plan and verify modes ran;
-- a kernel upgrade on the installed hub. It passes in the emulator (`image/install-test.sh`)
-  and ran in the RAM image on the hub before the install.
+- `restore-stock.sh --yes` (writing the backup images back) - its plan and verify modes ran.
 
 ## What the board needs beyond plain Debian
 
@@ -53,6 +59,7 @@ Not covered:
 | Debian builds every mt76 module the MT7663 SDIO WiFi needs except `mt7663s` itself | DKMS package that builds that one module from `linux-source-6.12` for each kernel | `dkms/` |
 | A failed DKMS build leaves the new kernel half-configured, and the newest kernel becomes the default even without a WiFi module | Replacement kernel hook (`dkms-eight`) and `eight-menu-guard`, which keeps the default boot entry on a kernel that has the module and an initrd | `image/rootfs-full/` |
 | The 6.12 `mtk-sd` driver turns on "single burst" DMA; on this SDIO host the Bluetooth driver's first write then hangs the card, WiFi included | `eight-sdio-fixup` clears bit 16 of `MSDC_PATCH_BIT1` before the two function drivers are loaded. Mainline handles this itself from 6.16 (commit `920e6bfa6a11`); not tried on the hub | `image/rootfs/usr/local/sbin/eight-sdio-fixup` |
+| On an SDIO chip `mt76` lets most received frames bypass its reorder buffer (a test meant for MMIO devices reads the SDIO worker's state), and a beacon that arrives between two subframes of an A-MSDU makes it throw the rest of the A-MSDU away; downloads fall to about 0.5 MB/s | DKMS package `mt76-reorder-fix-dkms` rebuilds `mt76.ko` with both fixed, and `eight-mt76-trial` makes the first boot with a rebuilt module a trial that falls back to Debian's module | `dkms/`, `image/rootfs-full/usr/local/sbin/eight-mt76-trial` |
 | mt76 reads the chip's nearly empty OTP and transmits at 3 dBm | `eight-wifi-cal` puts the calibration file the stock OS ships into the DTB (`mediatek,eeprom-data`); measured 20 dBm afterwards | `image/rootfs-full/usr/local/sbin/eight-wifi-cal` |
 | Opening an MCU UART while the MCU is sending can leave the transmitter held by a stray XOFF (3 of 12 opens in one test), and the Eight services then cannot talk to the MCU | `uart-xon --watch` notices the held transmitter and releases it; the cause in the 8250 driver is suspected, not proven | `image/src/uart-xon.c`, `eight-uart-unhold.service` |
 | `8250_mtk` numbers the UARTs in probe order, so `ttyS0` is not always the console | Stable `/dev/ttyEight0..2` names, and no `console=ttyS0` on the installed system's command line | `60-eight-uart.rules`, `image/rootfs-full/etc/default/u-boot` |
@@ -82,7 +89,8 @@ not just link state.
 
 - `dts/` - board device tree and `build.sh`. `dts/ksrc/` holds the unmodified kernel files the
   build includes (from Debian's `linux-source-6.12`, version in `ksrc/VERSION`).
-- `dkms/` - the `mt7663s-dkms` package; see `dkms/README.md`.
+- `dkms/` - the `mt7663s-dkms` and `mt76-reorder-fix-dkms` packages and their tests; see
+  `dkms/README.md`.
 - `image/` - builds the Debian root in Docker and tests it in QEMU. `rootfs/` is in every image;
   `rootfs-full/` adds apt, DKMS and the upgrade scripts; `src/` holds the small C helpers.
 - `install/` - `eight-install` (runs in the RAM image, writes slot b), `fit-extract.py`, and
@@ -106,7 +114,8 @@ Needs Docker (arm64), `dtc` and a C preprocessor.
 
 ```sh
 dts/build.sh                       # build/dtb/*.dtb
-dkms/build-deb.sh                  # build/debs/mt7663s-dkms_1.0_all.deb
+dkms/build-deb.sh                  # build/debs/mt7663s-dkms_1.0_all.deb, mt76-reorder-fix-dkms_1.1_all.deb
+dkms/test-reorder-fix.sh security  # the mt76 package in a clean container (builds, compares, trial boot)
 dkms/build-module.sh               # build/modules/<release>/mt7663s.ko (for the lean image)
 image/build.sh kexec               # build/kexec-static
 image/build.sh test                # lean image in build/, then the QEMU tests
@@ -171,9 +180,8 @@ partition (`/persistent`) and the same Tailscale identity.
 
 ## Known gaps
 
-- The installed system's upgrades have only been exercised in the emulator and in RAM. `boot_b`
-  is 166 MiB: two kernels (about 50 MB each) and the stock fallback kernel fit, a third does not;
-  `eight-boot-sync` drops the oldest FIT first.
+- `boot_b` is 166 MiB: two kernels (about 50 MB each) and the stock fallback kernel fit, a
+  third does not; `eight-boot-sync` drops the oldest FIT first. One upgrade has run on the hub.
 - The Eight binaries and free-sleep's Node and Python are copies from the stock OS and are not
   updated by apt.
 - A vendor update that rewrites slot b would overwrite Debian. The vendor's updater is masked on
@@ -183,7 +191,16 @@ partition (`/persistent`) and the same Tailscale identity.
   `serial8250_console_setup` (6.12.117), and the ports keep their numbers anyway.
 - Very short ssh sessions leave failed `session-*.scope` units, so `systemctl
   is-system-running` says "degraded". The health rules do not use it.
-- The SDIO interrupt rate under the Debian driver is high (about 19 k/s). Not investigated.
+- The two `mt76` receive bugs are fixed here by rebuilding `mt76.ko`; they are still in mainline and
+  have not been reported upstream. A kernel whose `mac80211.c` no longer looks the way the fix
+  scripts expect gets no rebuilt module (the build fails or is skipped) and runs Debian's, slowly.
+  The old kernel kept as the second boot entry (6.12.117) runs Debian's module too.
+- The SDIO worker is busy even when idle: `mt7615_phy_update_channel()` reads its survey registers
+  every 100 ms, and each read is a firmware command over SDIO (about 250 commands and 7-10 k host
+  interrupts a second). With Debian's `mt76.ko` this is what makes the reorder bypass bite almost
+  all the time.
+- Do not read `/sys/kernel/debug/ieee80211/phy0/mt76/napi_threaded` on this chip: it dereferences a
+  NULL pointer on SDIO and kills the reading process with a kernel oops.
 - RAM image only: `eight-stock-run stop` leaves the stock root's `sys/fs/cgroup` mounted.
 
 ## Licenses
