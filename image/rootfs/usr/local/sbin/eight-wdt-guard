@@ -12,6 +12,19 @@
 #   deadline  uptime > dead-man deadline + 150 s        (/run/eight-deadman.deadline, eight-hold)
 #   network   no healthy check for HEALTH_MIN*60+150 s  (/run/eight-net-ok, eight-net-health)
 #   return    eight-return.sh running for > 120 s       (/run/eight-return.started)
+#
+# INSTALLED SYSTEM (/etc/eight-installed): a reset boots Debian again and U-Boot counts it
+# (see /usr/local/lib/eight/policy.sh), so the limits are different. There is no dead-man
+# deadline. The soft actions are eight-net-health's; this guard only steps in after them:
+#   shutdown  a shutdown or reboot still running EIGHT_SHUTDOWN_HARD_S after it began
+#             (/run/eight-shutdown.started, written by eight-shutdown-stamp.service)
+#   return    eight-return.sh running for > 120 s, as above
+#   never ok  the network has not proven itself (/run/eight-net-proven) and is not healthy
+#             now at uptime EIGHT_BOOT_NET_LIMIT_S + 150 s; not in a boot that continues an outage
+#   outage    after it had proven itself: no healthy check for EIGHT_OUTAGE_REBOOT_S + 300 s
+#             although an outage reboot has been allowed for 300 s (eight-net-health did not act)
+# No network limit applies during a maintenance window (eight-boot-health maintenance).
+# The reset is "sync, remount read-only, reset" there, because the root is a real file system.
 WD=${EIGHT_WDT:-/dev/watchdog0}
 DEADLINE=/run/eight-deadman.deadline
 NETOK=/run/eight-net-ok
@@ -40,7 +53,82 @@ val() { # $1 = file, $2 = default; prints the first word if it is a number or "o
 	case "$_v" in off) echo off ;; '' | *[!0-9]*) echo "$2" ;; *) echo "$_v" ;; esac
 }
 
-trap '' TERM HUP INT PIPE
+# 0 = RAM test system, 1 = installed system
+INST=0
+if [ -e /etc/eight-installed ]; then
+	if [ -r /usr/local/lib/eight/policy.sh ]; then
+		. /usr/local/lib/eight/policy.sh
+		e8_settings
+		INST=1
+	else
+		say "installed system, but /usr/local/lib/eight/policy.sh is missing: only the RAM-mode network and return limits apply"
+		DEADLINE=/nonexistent
+		DEADMAN_MIN=999999
+	fi
+fi
+
+# Installed system: which hard limit is exceeded at uptime $1? Prints the reason, or nothing.
+# OUTAGE=1 when it is the outage rule (the reset then counts as the outage reboot).
+OUTAGE=0
+inst_why() {
+	_now=$1
+	OUTAGE=0
+	if [ -e "$E8_SHUTDOWN" ]; then
+		_s=$(val "$E8_SHUTDOWN" "$_now")
+		[ "$_s" = off ] && _s=$_now
+		if [ $((_now - _s)) -ge "$EIGHT_SHUTDOWN_HARD_S" ]; then
+			WHY="shutdown or reboot started at ${_s}s did not finish in ${EIGHT_SHUTDOWN_HARD_S}s"
+			return
+		fi
+		# a shutdown is under way: the network going down is part of it
+		return
+	fi
+	if [ -e "$RET" ]; then
+		_r=$(val "$RET" "$_now")
+		[ "$_r" = off ] && _r=$_now
+		if [ $((_now - _r)) -ge "$HARD_RET" ]; then
+			WHY="eight-return.sh stalled (started at ${_r}s)"
+			return
+		fi
+	fi
+	case " $EIGHT_HEALTH_REQUIRE " in *" none "*) return ;; esac
+	_m=$(e8_maint_until)
+	[ "$_m" -gt "$_now" ] && return
+	_last=$(val "$NETOK" none)
+	[ "$_last" = off ] && _last=none
+	if [ ! -e "$E8_NETPROVEN" ] && [ ! -e "$E8_OUTAGE_PENDING" ]; then
+		[ $((_now - _m)) -ge $((EIGHT_BOOT_NET_LIMIT_S + 150)) ] || return
+		# a healthy streak that is running right now gets the time to prove itself
+		if [ "$_last" = none ] || [ $((_now - _last)) -ge 60 ]; then
+			WHY="the network has not proven itself in this boot (limit ${EIGHT_BOOT_NET_LIMIT_S}s + 150s, last healthy check: $_last)"
+		fi
+		return
+	fi
+	[ "$_last" = none ] && _last=0
+	[ "$_m" -gt "$_last" ] && _last=$_m
+	if [ $((_now - _last)) -ge $((EIGHT_OUTAGE_REBOOT_S + 300)) ] && e8_outage_reboot_allowed 300; then
+		OUTAGE=1
+		_ago=never
+		[ "$E8_SINCE" = never ] || _ago="${E8_SINCE}s ago"
+		WHY="no healthy network since uptime ${_last}s and eight-net-health did not reboot (last outage reboot: $_ago)"
+	fi
+}
+
+if [ "$INST" = 1 ]; then
+	# systemd-shutdown asks every process to end (SIGTERM) after it has synced the disks, and
+	# waits 90 s for those that do not. Once a shutdown is under way this guard goes at once
+	# and leaves the watchdog ARMED: the rest of the shutdown has 31 s, or the SoC is reset.
+	on_term() {
+		if [ -e "$E8_SHUTDOWN" ]; then
+			say "shutdown in progress: exiting, the watchdog stays armed"
+			exit 0
+		fi
+	}
+	trap '' HUP INT PIPE
+	trap on_term TERM
+else
+	trap '' TERM HUP INT PIPE
+fi
 FEED=1
 if [ ! -c "$WD" ]; then
 	# no driver: a watchdog left armed by the previous kernel resets the SoC by itself
@@ -53,28 +141,53 @@ else
 	say "cannot open $WD (the kernel stops feeding it at watchdog.open_timeout): hard limits by SoC reset only"
 	FEED=0
 fi
-say "feed=$FEED; hard limits: deadline+${HARD_DEAD}s, network ${HARD_NET}s, return ${HARD_RET}s"
+if [ "$INST" = 1 ]; then
+	say "feed=$FEED; installed system; hard limits: shutdown ${EIGHT_SHUTDOWN_HARD_S}s, return ${HARD_RET}s, network never proven $((EIGHT_BOOT_NET_LIMIT_S + 150))s, outage $((EIGHT_OUTAGE_REBOOT_S + 300))s (one reboot per ${EIGHT_OUTAGE_REBOOT_EVERY_S}s)$([ -e "$E8_OUTAGE_PENDING" ] && echo '; this boot continues an outage')"
+else
+	say "feed=$FEED; hard limits: deadline+${HARD_DEAD}s, network ${HARD_NET}s, return ${HARD_RET}s"
+fi
 
 while :; do
 	now=$(up)
 	why=
-	d=$(val "$DEADLINE" $((DEADMAN_MIN * 60)))
-	if [ "$d" != off ] && [ "$now" -ge $((d + HARD_DEAD)) ]; then why="dead-man deadline ${d}s passed"; fi
-	case " $HEALTH_REQUIRE " in
-	*" none "*) ;;
-	*)
-		last=$(val "$NETOK" 0)
-		[ "$last" = off ] && last=0
-		if [ $((now - last)) -ge "$HARD_NET" ]; then why="no healthy network since uptime ${last}s"; fi
-		;;
-	esac
-	if [ -e "$RET" ]; then
-		r=$(val "$RET" "$now")
-		[ "$r" = off ] && r=$now
-		if [ $((now - r)) -ge "$HARD_RET" ]; then why="eight-return.sh stalled (started at ${r}s)"; fi
+	if [ "$INST" = 1 ]; then
+		WHY=
+		inst_why "$now"
+		why=$WHY
+	else
+		d=$(val "$DEADLINE" $((DEADMAN_MIN * 60)))
+		if [ "$d" != off ] && [ "$now" -ge $((d + HARD_DEAD)) ]; then why="dead-man deadline ${d}s passed"; fi
+		case " $HEALTH_REQUIRE " in
+		*" none "*) ;;
+		*)
+			last=$(val "$NETOK" 0)
+			[ "$last" = off ] && last=0
+			if [ $((now - last)) -ge "$HARD_NET" ]; then why="no healthy network since uptime ${last}s"; fi
+			;;
+		esac
+		if [ -e "$RET" ]; then
+			r=$(val "$RET" "$now")
+			[ "$r" = off ] && r=$now
+			if [ $((now - r)) -ge "$HARD_RET" ]; then why="eight-return.sh stalled (started at ${r}s)"; fi
+		fi
 	fi
 	if [ -n "$why" ]; then
 		say "HARD LIMIT at uptime ${now}s: $why -> resetting the SoC"
+		if [ "$INST" = 1 ]; then
+			# note it (never wait for the disk), then: sync, remount read-only, reset
+			(
+				if [ "$OUTAGE" = 1 ]; then
+					date +%s > "$E8_OUTAGE_STAMP"
+					: > "$E8_OUTAGE_PENDING"
+				fi
+				e8_record hard-reset "$why"
+			) > /dev/null 2>&1 3>&- &
+			sleep 1 3>&-
+			echo s > /proc/sysrq-trigger
+			sleep 2 3>&-
+			echo u > /proc/sysrq-trigger
+			sleep 2 3>&-
+		fi
 		echo b > /proc/sysrq-trigger
 		# still here? stop feeding: the watchdog resets the SoC within its timeout
 		while :; do sleep 60; done

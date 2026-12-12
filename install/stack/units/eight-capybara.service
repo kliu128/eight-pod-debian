@@ -1,0 +1,43 @@
+# Stock capybara.service on Debian's libraries. Kept from stock: command, directory,
+# environment, memory limits, restart delay, stop timeout. Changed on purpose:
+#  - Type=exec, no WatchdogSec: this is the set-up that was run on the hub (RAM test). Stock
+#    uses Type=notify + WatchdogSec=60; optional/capybara-notify-watchdog.conf turns that on
+#    once Capybara is seen to report READY on Debian.
+#  - no StartLimitAction=reboot and no fallback.sh: a crash loop keeps retrying instead of
+#    rebooting the hub or switching the boot slot.
+#  - Capybara may not reboot the hub. It asks logind for a reboot when it thinks Bluetooth,
+#    a UART or its cloud link is wedged (seen on the Debian kernel), and falls back to
+#    reboot(2). The D-Bus rule /etc/dbus-1/system.d/eight-vendor-power.conf refuses the
+#    request (logind itself would grant it to any root process) and the unit has no
+#    CAP_SYS_BOOT. Reboots by the administrator and by free-sleep are not affected.
+#  - the ICU version it loads is pinned by eight-capybara.service.d/icu.conf (eight-stack-copy).
+[Unit]
+Description=Eight Capybara (pod control daemon)
+After=dbus.service bluetooth.service NetworkManager.service eight-firewall.service eight-nats.service eight-uart-unhold.service
+Wants=bluetooth.service NetworkManager.service eight-nats.service eight-uart-unhold.service
+Requires=eight-firewall.service
+PartOf=eight-stack.target
+RequiresMountsFor=/persistent /deviceinfo /var/volatile
+AssertPathIsMountPoint=/persistent
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+NotifyAccess=main
+MemoryHigh=1800M
+MemoryMax=2000M
+Environment=LC_CTYPE=en_US.utf8
+Environment=HOME=/root
+Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/root/.net
+Environment=NODE_ENV=production
+Environment=LD_LIBRARY_PATH=/opt/eight-compat/lib
+WorkingDirectory=/opt/eight
+ExecStartPre=/opt/eight/bin/reset-capybara-cache.sh
+ExecStart=/opt/eight/bin/Eight.Capybara
+Restart=always
+RestartSec=7
+TimeoutStopSec=30s
+CapabilityBoundingSet=~CAP_SYS_BOOT
+
+[Install]
+WantedBy=eight-stack.target

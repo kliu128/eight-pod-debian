@@ -1,0 +1,15 @@
+[Unit]
+Description=Eight Pod: give U-Boot its retries back once this boot has proven itself (installed system)
+Documentation=file:/usr/local/lib/eight/policy.sh
+ConditionPathExists=/etc/eight-installed
+After=eight-stage.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/eight-boot-health run
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

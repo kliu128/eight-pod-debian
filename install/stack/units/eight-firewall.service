@@ -1,0 +1,20 @@
+# Stock's packet filter (port 3000 only over Tailscale, outbound limits) and its /etc/hosts
+# block of the vendor cloud, applied from the copies under /etc/eight/firewall.
+# Every unit of the pod software Requires= this one: if it fails or is stopped, they do not run.
+# A failure leaves no rules behind, so it never cuts off ssh.
+[Unit]
+Description=Pod software packet filter and vendor cloud block
+DefaultDependencies=no
+After=local-fs.target systemd-remount-fs.service systemd-modules-load.service
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/eight-firewall apply
+ExecStop=/usr/local/sbin/eight-firewall remove
+
+[Install]
+WantedBy=eight-stack.target

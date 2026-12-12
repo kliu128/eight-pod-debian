@@ -4,6 +4,8 @@
 #   /in     (ro)  build/ directory of the project: dtb/, modules/, debs/, stage-in/
 #   /out          output directory (build/ for the default lean image, build-full/, ...)
 #   /cache        named docker volume: cached base rootfs + work area
+#   /install (ro) install/ directory of the project, if there is one (full variant: the
+#                 installer and its helpers are put into the image)
 # Environment:
 #   VARIANT=lean|full   lean: the test image. full: the upgrade-drill image (apt sources,
 #                       dkms + headers + linux-source + mt7663s-dkms, image/rootfs-full/)
@@ -31,8 +33,9 @@ initramfs-tools linux-image-arm64"
 # full variant, on top of the above. All of it comes from trixie main at image build
 # time, so headers and linux-source-6.12 are exactly the image kernel's version and
 # trixie-security has a newer set to upgrade to. linux-headers pulls gcc-14; dkms pulls
-# make, patch, dpkg-dev. No u-boot-tools / libubootenv-tool: nothing in the image can
-# write the U-Boot environment.
+# make, patch, dpkg-dev.
+# More packages come from image/packages.d/*.list (see extra_packages below): they are
+# installed on top of the cached base, so adding one does not rebuild the base.
 PKGS_FULL="dkms linux-headers-arm64 linux-source-6.12 squashfs-tools"
 DKMS_DEB=$(ls "$IN"/debs/mt7663s-dkms_*_all.deb 2> /dev/null | tail -n 1 || true)
 
@@ -121,6 +124,60 @@ mkdir -p "$ROOT"
 log "unpacking base rootfs"
 tar -xf "$BASE" -C "$ROOT" --numeric-owner
 
+# ---------------------------------------------------------------- extra packages
+# image/packages.d/NAME.list      packages for the full variant (the one that gets installed)
+# image/packages.d/NAME.all.list  packages for every variant
+# One package per line, "#" starts a comment. They are installed with apt on top of the
+# cached base, from the one suite the base was built from (its /etc/apt/sources.list), so
+# the versions match the base. Downloaded .debs and the package lists are kept in the cache
+# volume (/cache/apt-extra): a rebuild needs the network only for packages it has not seen.
+extra_packages() {
+	local f
+	for f in "$IMG"/packages.d/*.list; do
+		[ -f "$f" ] || continue
+		case "$f" in
+		*.all.list) ;;
+		*) [ "$VARIANT" = full ] || continue ;;
+		esac
+		sed 's/#.*//' "$f"
+	done | tr -s ' \t' '\n' | { grep -E '^[a-z0-9][a-z0-9.+:-]*$' || true; } | sort -u | tr '\n' ' '
+}
+EXTRA_PKGS=$(extra_packages)
+if [ -n "$EXTRA_PKGS" ]; then
+	log "extra packages (image/packages.d): $EXTRA_PKGS"
+	mkdir -p "$CACHE/apt-extra/archives/partial" "$CACHE/apt-extra/lists/partial"
+	extra_cleanup() {
+		rm -f "$ROOT/usr/sbin/policy-rc.d"
+		local m
+		for m in "$ROOT/proc" "$ROOT/var/lib/apt/lists" "$ROOT/var/cache/apt/archives"; do
+			mountpoint -q "$m" && umount "$m" || true
+		done
+	}
+	trap extra_cleanup EXIT
+	(
+		# one build at a time in the shared download cache
+		flock -w 1800 9 || { echo "could not lock $CACHE/apt-extra" >&2; exit 1; }
+		mount --bind "$CACHE/apt-extra/archives" "$ROOT/var/cache/apt/archives"
+		mount --bind "$CACHE/apt-extra/lists" "$ROOT/var/lib/apt/lists"
+		mount -t proc proc "$ROOT/proc"
+		printf '#!/bin/sh\nexit 101\n' > "$ROOT/usr/sbin/policy-rc.d"
+		chmod 0755 "$ROOT/usr/sbin/policy-rc.d"
+		cat /etc/resolv.conf > "$ROOT/etc/resolv.conf"
+		apt_extra() { chroot "$ROOT" apt-get -y --no-install-recommends -o Acquire::Retries=3 -o Dpkg::Options::=--force-confold "$@"; }
+		# shellcheck disable=SC2086
+		if ! ls "$CACHE"/apt-extra/lists/*_Packages* > /dev/null 2>&1 || ! apt_extra install $EXTRA_PKGS > "$WORK/apt-extra.log" 2>&1; then
+			chroot "$ROOT" apt-get -o Acquire::Retries=3 update > "$WORK/apt-extra.log" 2>&1 || { cat "$WORK/apt-extra.log" >&2; exit 1; }
+			apt_extra install $EXTRA_PKGS >> "$WORK/apt-extra.log" 2>&1 || { cat "$WORK/apt-extra.log" >&2; exit 1; }
+		fi
+	) 9> "$CACHE/apt-extra/lock"
+	extra_cleanup
+	trap - EXIT
+	grep -E '^(Setting up|The following NEW)' "$WORK/apt-extra.log" | sed 's/^/    /' || true
+	for p in $EXTRA_PKGS; do
+		chroot "$ROOT" dpkg-query -W -f '${Status}' "$p" 2> /dev/null | grep -q 'install ok installed' || { echo "extra package $p is not installed" >&2; exit 1; }
+	done
+fi
+
 REL=$(ls "$ROOT/lib/modules" | head -n 1)
 log "kernel release: $REL"
 
@@ -131,7 +188,7 @@ overlay() { # $1 = directory under /image whose files are copied over the root
 		case "$f" in
 		usr/local/sbin/* | usr/local/bin/*) mode=0755 ;;
 		# hooks run by run-parts / initramfs-tools must be executable
-		etc/kernel/*.d/* | etc/initramfs-tools/hooks/* | etc/initramfs-tools/scripts/*/*) mode=0755 ;;
+		etc/kernel/*.d/* | etc/initramfs-tools/hooks/* | etc/initramfs-tools/scripts/*/* | etc/initramfs/post-update.d/*) mode=0755 ;;
 		esac
 		install -D -o root -g root -m "$mode" "$IMG/$1/$f" "$ROOT/$f"
 	done
@@ -163,6 +220,19 @@ strip "$ROOT/usr/local/sbin/uart-xon"
 gcc -O2 -static -o "$ROOT/usr/local/sbin/ramlog" "$IMG/src/ramlog.c"
 strip "$ROOT/usr/local/sbin/ramlog"
 install -D -m 0755 "$IMG/tools/mkcpio.py" "$ROOT/usr/local/bin/mkcpio.py"
+if [ "$VARIANT" = full ] && [ -f /install/eight-install ]; then
+	# the installer travels with the image it installs: /usr/local/sbin/eight-install and
+	# everything else of install/ under /usr/local/lib/eight-install
+	install -m 0755 /install/eight-install "$ROOT/usr/local/sbin/eight-install"
+	install -d "$ROOT/usr/local/lib/eight-install"
+	(cd /install && find . -type f ! -name eight-install ! -name '.*' | sort) | while read -r f; do
+		f=${f#./}
+		mode=0644
+		[ ! -x "/install/$f" ] || mode=0755
+		install -D -o root -g root -m "$mode" "/install/$f" "$ROOT/usr/local/lib/eight-install/$f"
+	done
+	log "installer: /usr/local/sbin/eight-install + $(find "$ROOT/usr/local/lib/eight-install" -type f | wc -l) file(s) in /usr/local/lib/eight-install"
+fi
 ln -sf /opt/tailscale/tailscale "$ROOT/usr/local/bin/tailscale"
 
 # root ssh: key-only, keys = the Mac's public keys
@@ -292,7 +362,14 @@ if [ "$VARIANT" = full ]; then
 	echo "$GUARD_OUT" | sed 's/^/    /'
 	grep -q "^[[:space:]]*fdt /boot/dtb/mt8365-eight-pod.dtb" "$ROOT/boot/extlinux/extlinux.conf" || { echo "extlinux.conf has no fdt line" >&2; exit 1; }
 	grep -q "^[[:space:]]*initrd /boot/initrd.img-$REL" "$ROOT/boot/extlinux/extlinux.conf" || { echo "extlinux.conf has no initrd line" >&2; exit 1; }
-	! chroot "$ROOT" sh -c 'command -v fw_setenv' > /dev/null || { echo "fw_setenv must not be in the image" >&2; exit 1; }
+	# fw_setenv is in the image (libubootenv-tool), but nothing may be able to use it by
+	# accident: no /etc/fw_env.config until eight-install writes one into the installed
+	# system, and eight-fw-setenv only logs unless /etc/eight-installed exists.
+	[ ! -e "$ROOT/etc/fw_env.config" ] || { echo "/etc/fw_env.config must not be in the image" >&2; exit 1; }
+	[ ! -e "$ROOT/etc/eight-installed" ] || { echo "/etc/eight-installed must not be in the image" >&2; exit 1; }
+	for t in mkimage fw_setenv fw_printenv fsck.vfat mkfs.ext4 dtc flock; do
+		chroot "$ROOT" sh -c "command -v $t" > /dev/null || { echo "the full image lacks $t (image/packages.d)" >&2; exit 1; }
+	done
 fi
 
 # trim
@@ -464,8 +541,11 @@ sha() { sha256sum "$1" | cut -d' ' -f1; }
 		echo "  dkms status: $(chroot "$ROOT" dkms status | tr '\n' ';')"
 		echo "  Debian initrd: $INITRD_INFO"
 		echo "  $(echo "$GUARD_OUT" | tail -n 1)"
-		echo "  U-Boot environment: eight-fw-setenv is a STUB (appends its arguments to /run/eight-fw-setenv.log);"
-		echo "    fw_setenv is not installed"
+		echo "  extra packages (image/packages.d): $EXTRA_PKGS"
+		echo "  U-Boot environment: in this RAM image eight-fw-setenv only logs (/run/eight-fw-setenv.log) and"
+		echo "    there is no /etc/fw_env.config; eight-install writes one into the installed system, where"
+		echo "    eight-fw-setenv writes boot_b_success / retry_boot_b / current_slot for real"
+		echo "  install to slot b: eight-install --dry-run, then eight-install (see its --help)"
 		echo "  on the device, after the image is up (each command reports PASS/FAIL, long steps run detached):"
 		echo "    eight-hold 180                    # keep the dead-man timer away for the drill"
 		echo "    eight-upgrade-drill status"

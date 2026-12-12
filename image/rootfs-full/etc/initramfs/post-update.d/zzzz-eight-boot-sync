@@ -1,0 +1,8 @@
+#!/bin/sh
+# Eight Pod: update-initramfs runs this after it wrote an initrd ($1 = kernel version,
+# $2 = the initrd). U-Boot does not read /boot: the initrd it loads is the copy inside the
+# FIT image on boot_b, so a rebuilt initrd means a new FIT image (eight-boot-sync).
+# In the RAM image this does nothing. Never fails update-initramfs.
+[ -x /usr/local/sbin/eight-boot-sync ] || exit 0
+/usr/local/sbin/eight-boot-sync --hook "initramfs post-update ${1:-}" >&2 || true
+exit 0

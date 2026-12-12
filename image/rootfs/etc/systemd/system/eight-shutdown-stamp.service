@@ -1,0 +1,15 @@
+[Unit]
+Description=Eight Pod: tell eight-wdt-guard when a shutdown or reboot begins (installed system)
+Documentation=file:/usr/local/lib/eight/policy.sh
+ConditionPathExists=/etc/eight-installed
+# Nothing is ordered after this unit, so its ExecStop runs at the very start of a shutdown.
+# eight-wdt-guard then resets the SoC if the shutdown has not finished EIGHT_SHUTDOWN_HARD_S later.
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/eight-boot-health shutdown-stamp
+
+[Install]
+WantedBy=multi-user.target

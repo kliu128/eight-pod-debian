@@ -1,0 +1,16 @@
+# As in the stock fstab: Capybara and frank rewrite heartbeat files under /var/volatile/tmp
+# all the time; they belong in RAM, not on the eMMC.
+[Unit]
+Description=RAM file system for the pod software's heartbeat files
+DefaultDependencies=no
+Conflicts=umount.target
+Before=local-fs.target umount.target
+
+[Mount]
+What=tmpfs
+Where=/var/volatile
+Type=tmpfs
+Options=rw,nosuid,nodev,mode=0755
+
+[Install]
+WantedBy=local-fs.target

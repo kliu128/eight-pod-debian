@@ -6,10 +6,15 @@
 #                    no watchdog driver; PASS = SECOND: lines, then the watchdog resets the machine
 #     guard          eight-return.sh is replaced (via the /eight-root overlay) by one that hangs;
 #                    PASS = eight-wdt-guard prints HARD LIMIT and the machine resets
+#     installed [scenario ...]   the installed-system policy: qemu-test-installed.sh
 # Logs: /out/qemu/<test>.log
 # WORK_TAG (set by build.sh, one per output directory) keeps the scratch files of
 # concurrent runs apart: /cache/qemu<tag>
 set -euo pipefail
+if [ "${1:-}" = installed ]; then
+	shift
+	exec "$(dirname "$0")/qemu-test-installed.sh" "$@"
+fi
 OUT=/out IMG=/image T=/cache/qemu${WORK_TAG:-} Q=/out/qemu
 MEM=${QEMU_MEM:-1536}
 mkdir -p "$T" "$Q"

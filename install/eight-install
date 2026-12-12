@@ -1,0 +1,586 @@
+#!/bin/bash
+# eight-install [--dry-run | --yes] [options]
+#
+# Install this Debian system into slot b of the Eight Pod hub's eMMC. Runs INSIDE the Debian
+# RAM system on the hub (full image, "emmc" device tree, so the eMMC is visible).
+#
+# What it writes - and nothing else:
+#   rootfs_b (mmcblk0p7)  new ext4 file system: the image's root (the pristine squashfs this
+#                         RAM system booted from), plus what this boot imported from the
+#                         vendor OS (WiFi profiles, SSH host keys, Tailscale binaries and
+#                         state), plus the settings of an installed system (fstab, ...)
+#   boot_b   (mmcblk0p6)  the existing FAT file system is kept. A copy of the vendor
+#                         kernel (boot_a:/fitImage, read-only) is there as stock-fitImage
+#                         (one that is already there is kept if it reads back identical to
+#                         boot_a's, else written), eight-boot-sync adds the Debian FIT image
+#                         and the new extlinux/extlinux.conf (Debian first, the vendor
+#                         kernel with root=rootfs_a as the last entry: what U-Boot falls
+#                         through to if a Debian image cannot be loaded), then everything
+#                         else on boot_b is removed: the old slot b's vendor kernel
+#                         (/fitImage), files of boot tests (/proof.itb, old menu files; the
+#                         menu files are kept in /var/lib/eight-boot/before-install)
+# It never writes the U-Boot environment (mmcblk0boot1), slot a, recovery, the bootloaders,
+# firmware or persist: every other partition is checked to be read-only at the block layer
+# before the two targets are unlocked, and the targets are locked again at the end.
+# After it has run, U-Boot still boots slot a: switching slots is a separate, deliberate step.
+#
+#   --dry-run          all checks, print the plan, write nothing
+#   --yes              really install (without it: same as --dry-run)
+#   --no-stack         do not copy the vendor + free-sleep software
+#   --stack-copy PATH  the script that copies it (default: stack/eight-stack-copy next to
+#                      this script or in /usr/local/lib/eight-install, with the files next
+#                      to it); called as PATH <stock root, read-only> <new root>, then as
+#                      PATH --check <new root>; then eight-stack.target is enabled
+#   --post-hook PATH   run PATH <new root> after everything is in place, before the checks
+#   --test-fdt FILE    (emulator tests) boot with this device tree instead of the board's
+#   --test-append STR  (emulator tests) extra kernel arguments for the boot menu
+#   -h, --help
+# Environment (tests on a loop device):
+#   EIGHT_DISK            the disk (default /dev/mmcblk0)
+#   EIGHT_INSTALL_SRC     the running system to import from (default /)
+#   EIGHT_INSTALL_LOWER   the pristine root: a mounted directory or a squashfs image/device
+#                         (default: the loop device of /rootfs.squashfs)
+#   EIGHT_INSTALL_ANY_KERNEL=1   the running kernel need not be the image's (a container)
+#   EIGHT_WIFI_MAC        MAC address for the WiFi calibration (default: wlan0's)
+# Log: /var/log/eight-install.log (copied into the new root).
+# Exit status: 0 installed and verified (or dry run passed), 1 failed, 2 usage.
+set -u
+export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+VERSION=1
+ME=$(readlink -f "$0")
+HERE=$(dirname "$ME")
+
+DISK=${EIGHT_DISK:-/dev/mmcblk0}
+SRC=${EIGHT_INSTALL_SRC:-/}
+SRC=${SRC%/}
+LOWER_SPEC=${EIGHT_INSTALL_LOWER:-}
+M=/run/eight-install
+LOG=/var/log/eight-install.log
+TARGET=$M/root
+
+# The hub's partition table: number label start sectors (512-byte sectors).
+# "-" = not checked (the end of the disk differs between the hub and test images).
+LAYOUT='1 bootloaders 1024 8192
+2 recovery 12288 340786
+3 firmware 356352 755080
+4 boot_a 1114112 340786
+5 rootfs_a 1454904 12582912
+6 boot_b 14041088 340786
+7 rootfs_b 14381880 12582912
+8 persist 26964792 -'
+
+DRY=1
+STACK=1
+STACK_COPY=
+POST_HOOK=
+TEST_FDT=
+TEST_APPEND=
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--dry-run) DRY=1 ;;
+	--yes) DRY= ;;
+	--no-stack) STACK= ;;
+	--stack-copy) STACK_COPY=${2:?}; shift ;;
+	--post-hook) POST_HOOK=${2:?}; shift ;;
+	--test-fdt) TEST_FDT=${2:?}; shift ;;
+	--test-append) TEST_APPEND=${2:?}; shift ;;
+	-h | --help) sed -n '2,/^# Exit status/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	*) echo "eight-install: unknown option $1 (see --help)" >&2; exit 2 ;;
+	esac
+	shift
+done
+
+mkdir -p "$M" "$(dirname "$LOG")"
+exec > >(tee -a "$LOG") 2>&1
+T0=$(date +%s)
+say() { echo "eight-install: $*"; }
+step() { echo; echo "=== $* ($(($(date +%s) - T0)) s)"; }
+WRITES=()
+UNLOCKED=
+DISK_RO_WAS=
+FORCE_RO_WAS=
+OK=
+
+# ---------------------------------------------------------------- devices
+DISKNAME=$(basename "$(readlink -f "$DISK")")
+SYS=/sys/class/block
+pdev() { # partition number -> device node
+	local p
+	for p in "$SYS/$DISKNAME"/"$DISKNAME"*; do
+		[ -r "$p/partition" ] || continue
+		if [ "$(cat "$p/partition")" = "$1" ]; then echo "/dev/$(basename "$p")"; return 0; fi
+	done
+	return 1
+}
+pname() { sed -n 's/^PARTNAME=//p' "$SYS/$(basename "$1")/uevent"; }
+is_ro() { [ "$(blockdev --getro "$1" 2> /dev/null)" = 1 ]; }
+mounted_dev() { # is this block device mounted anywhere?
+	local mm
+	mm=$(cat "$SYS/$(basename "$1")/dev")
+	awk -v d="$mm" '$3 == d { f = 1 } END { exit !f }' /proc/self/mountinfo
+}
+
+umount_all() {
+	local m
+	for m in "$TARGET/boot/uboot" "$TARGET/dev" "$TARGET/proc" "$TARGET/sys" "$TARGET/run" "$TARGET/tmp" "$TARGET" "$M/bootb" "$M/boota" "$M/stock" "$M/lower"; do
+		mountpoint -q "$m" 2> /dev/null || continue
+		umount -R "$m" 2> /dev/null || umount -Rl "$m" 2> /dev/null || true
+	done
+	[ -z "${LOWER_LOOP:-}" ] || { losetup -d "$LOWER_LOOP" 2> /dev/null; LOWER_LOOP=; }
+}
+relock() {
+	[ -n "$UNLOCKED" ] || return 0
+	sync
+	blockdev --setro "$P6" 2> /dev/null
+	blockdev --setro "$P7" 2> /dev/null
+	if [ "$DISK_RO_WAS" = 1 ]; then blockdev --setro "$DISK" 2> /dev/null; fi
+	if [ -n "$FORCE_RO_WAS" ] && [ -w "$SYS/$DISKNAME/force_ro" ]; then echo "$FORCE_RO_WAS" > "$SYS/$DISKNAME/force_ro"; fi
+	UNLOCKED=
+	say "locked again: $P6 ro=$(blockdev --getro "$P6") $P7 ro=$(blockdev --getro "$P7") $DISK ro=$(blockdev --getro "$DISK")"
+}
+on_exit() {
+	local rc=$?
+	trap - EXIT
+	umount_all
+	relock
+	if [ -n "$OK" ]; then exit 0; fi
+	echo
+	say "FAILED (exit status $rc) after $(($(date +%s) - T0)) s. Log: $LOG"
+	if [ ${#WRITES[@]} -gt 0 ]; then
+		say "slot b was being written (${WRITES[*]}) and is NOT bootable now."
+		say "U-Boot still boots slot a: nothing else on the eMMC was written. Fix the cause and run eight-install again."
+	else
+		say "nothing was written to the eMMC."
+	fi
+	[ "$rc" != 0 ] || rc=1
+	exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 1' HUP INT TERM
+die() { echo; say "ERROR: $*"; exit 1; }
+run() { # a step that must work
+	"$@" || die "'$*' failed"
+}
+
+# ---------------------------------------------------------------- 0. checks
+step "checks (eight-install v$VERSION, $([ -n "$DRY" ] && echo 'DRY RUN' || echo 'REAL INSTALL'), disk $DISK)"
+[ "$(id -u)" = 0 ] || die "must be root"
+for t in blockdev mkfs.ext4 e2fsck fsck.vfat mkimage fw_printenv dtc sha256sum findmnt chroot cp tee; do
+	command -v "$t" > /dev/null || die "$t is not installed (this must be the full image, built with image/packages.d)"
+done
+[ -b "$DISK" ] || die "no $DISK (boot the RAM system with the 'emmc' device tree)"
+
+if :; then
+	[ ! -e /etc/eight-installed ] || die "this is an installed system (/etc/eight-installed): the installer runs from the RAM system"
+	[ "$(findmnt -no FSTYPE /)" = overlay ] || die "the running root is not the RAM overlay ($(findmnt -no SOURCE,FSTYPE /))"
+	grep -q 'Eight Layer' /etc/os-release 2> /dev/null && die "this is the vendor OS"
+fi
+[ -x "$SRC/usr/local/sbin/eight-boot-sync" ] || die "no $SRC/usr/local/sbin/eight-boot-sync: this image cannot be installed (rebuild the full image)"
+
+# the partition table must be the hub's
+P4= P5= P6= P7= P8=
+while read -r n label start sectors; do
+	d=$(pdev "$n") || die "$DISK has no partition $n (expected $label)"
+	got="$(pname "$d") $(cat "$SYS/$(basename "$d")/start") $(cat "$SYS/$(basename "$d")/size")"
+	want="$label $start $sectors"
+	[ "$sectors" != - ] || { got=${got% *}; want=${want% *}; }
+	[ "$got" = "$want" ] || die "partition $n ($d) is '$got', expected '$want': not the partition table this installer knows"
+	case "$label" in boot_a) P4=$d ;; boot_b) P6=$d ;; rootfs_b) P7=$d ;; rootfs_a) P5=$d ;; persist) P8=$d ;; esac
+done <<< "$LAYOUT"
+[ "$(ls -d "$SYS/$DISKNAME"/"$DISKNAME"*/partition | wc -l)" = 8 ] || die "$DISK has more than the 8 known partitions"
+say "partition table ok: boot_b = $P6, rootfs_b = $P7 (the only two devices written)"
+wdev() { # every write to a block device goes through this test
+	case "$1" in "$P6" | "$P7") return 0 ;; esac
+	die "INTERNAL: refusing to write $1 (only $P6 and $P7 are ever written)"
+}
+for d in "$P6" "$P7"; do
+	mounted_dev "$d" && die "$d is mounted: $(findmnt -rno TARGET -S "$d" | tr '\n' ' ')"
+	[ -z "$(ls "$SYS/$(basename "$d")/holders" 2> /dev/null)" ] || die "$d is in use (holders)"
+done
+[ "$(blkid -o value -s TYPE "$P6" 2> /dev/null)" = vfat ] || die "$P6 (boot_b) does not hold a FAT file system: this installer keeps the vendor's and does not make one"
+
+# the pristine root this system was started from
+LOWER=
+LOWER_LOOP=
+find_lower() {
+	local l spec=$LOWER_SPEC
+	if [ -z "$spec" ]; then
+		for l in /sys/block/loop*; do
+			[ -r "$l/loop/backing_file" ] || continue
+			case "$(cat "$l/loop/backing_file")" in */rootfs.squashfs*) spec=/dev/$(basename "$l"); break ;; esac
+		done
+		[ -n "$spec" ] || die "cannot find the loop device of /rootfs.squashfs (is this the RAM system? else set EIGHT_INSTALL_LOWER)"
+	fi
+	if [ -d "$spec" ]; then
+		LOWER=$spec
+	else
+		mkdir -p "$M/lower"
+		if [ -b "$spec" ]; then
+			mount -t squashfs -o ro "$spec" "$M/lower" || die "cannot mount $spec (squashfs)"
+		else
+			LOWER_LOOP=$(losetup -f --show -r "$spec") || die "losetup $spec failed"
+			mount -t squashfs -o ro "$LOWER_LOOP" "$M/lower" || die "cannot mount $spec (squashfs)"
+		fi
+		LOWER=$M/lower
+	fi
+	[ -x "$LOWER/usr/local/sbin/eight-boot-sync" ] && [ -d "$LOWER/lib/modules" ] || die "$spec is not the full image's root"
+	[ ! -e "$LOWER/etc/eight-installed" ] || die "$spec is an installed root, not the image"
+}
+find_lower
+REL=$(uname -r)
+[ -d "$LOWER/lib/modules/$REL" ] || [ -n "${EIGHT_INSTALL_ANY_KERNEL:-}" ] || die "the running kernel $REL is not the image's ($(ls "$LOWER/lib/modules" | tr '\n' ' '))"
+NEED_KB=$(du -skx "$LOWER" 2> /dev/null | cut -f1)
+say "image root: $LOWER, $((NEED_KB / 1024)) MB, kernel(s) $(ls "$LOWER/lib/modules" | tr '\n' ' ')"
+[ "$NEED_KB" -lt $((4 * 1024 * 1024)) ] || die "the image root is larger than 4 GB: it does not fit rootfs_b with room to spare"
+
+# what this boot imported and the installed system needs again
+IMPORTS=()
+imp() { [ -e "$SRC$1" ] && IMPORTS+=("$1"); }
+for f in "$SRC"/etc/NetworkManager/system-connections/*.nmconnection "$SRC"/etc/ssh/ssh_host_*; do
+	[ -e "$f" ] && IMPORTS+=("${f#"$SRC"}")
+done
+imp /root/.ssh/authorized_keys
+imp /opt/tailscale/tailscaled
+imp /opt/tailscale/tailscale
+imp /etc/default/tailscaled
+imp /var/lib/tailscale
+imp /etc/eight-test.env
+imp /boot/stock
+NM=$(ls "$SRC"/etc/NetworkManager/system-connections/*.nmconnection 2> /dev/null | wc -l)
+say "to import from the running system: $NM WiFi profile(s), $(ls "$SRC"/etc/ssh/ssh_host_*_key 2> /dev/null | wc -l) SSH host key(s), tailscale: $([ -x "$SRC/opt/tailscale/tailscaled" ] && echo binaries || echo NO BINARIES) $([ -s "$SRC/var/lib/tailscale/tailscaled.state" ] && echo '+ state' || echo 'NO STATE')"
+if :; then
+	[ "$NM" -gt 0 ] || die "no WiFi profile in /etc/NetworkManager/system-connections: the installed system would have no network"
+	[ -x "$SRC/opt/tailscale/tailscaled" ] && [ -s "$SRC/var/lib/tailscale/tailscaled.state" ] || die "no Tailscale binaries/state in the running system: the installed system would be unreachable"
+	[ -s "$SRC/root/.ssh/authorized_keys" ] || die "root has no authorized_keys"
+fi
+
+# the vendor OS, read-only: WiFi calibration data and the software stack come from it
+STOCK=
+if mountpoint -q /stock/ro 2> /dev/null; then
+	STOCK=/stock/ro
+else
+	mkdir -p "$M/stock"
+	if mount -t ext4 -o ro,noload,noatime "$P5" "$M/stock" 2> /dev/null; then STOCK=$M/stock; fi
+fi
+if [ -n "$STOCK" ] && grep -q 'Eight Layer' "$STOCK/etc/os-release" 2> /dev/null; then
+	say "vendor root (read-only): $STOCK = $(sed -n 's/^PRETTY_NAME=//p' "$STOCK/etc/os-release")"
+else
+	say "WARNING: no vendor root on $P5 (rootfs_a): no WiFi calibration data, no software stack"
+	STOCK=
+fi
+CAL=
+[ -n "$STOCK" ] && [ -s "$STOCK/lib/firmware/EEPROM_MT7663.bin" ] && CAL=$STOCK/lib/firmware/EEPROM_MT7663.bin
+if [ -n "$STACK" ]; then
+	if [ -z "$STACK_COPY" ]; then
+		for c in "$HERE/stack/eight-stack-copy" /usr/local/lib/eight-install/stack/eight-stack-copy; do
+			[ -x "$c" ] && { STACK_COPY=$c; break; }
+		done
+	fi
+	if [ -z "$STACK_COPY" ]; then
+		say "NOTE: no stack/eight-stack-copy: the vendor + free-sleep software is NOT copied"
+		STACK=
+	else
+		[ -x "$STACK_COPY" ] || die "$STACK_COPY is not executable"
+		[ -n "$STOCK" ] || die "the software stack is to be copied, but there is no vendor root (use --no-stack)"
+		say "software stack: $STACK_COPY $STOCK <new root>"
+	fi
+fi
+[ -z "$POST_HOOK" ] || [ -x "$POST_HOOK" ] || die "$POST_HOOK is not executable"
+[ -z "$TEST_FDT" ] || [ -s "$TEST_FDT" ] || die "no $TEST_FDT"
+
+# the U-Boot environment: read only, to show where things stand
+ENVCFG=$M/fw_env.config
+ENVDEV=/dev/${DISKNAME}boot1
+if [ -b "$ENVDEV" ]; then
+	echo "$ENVDEV 0x0000 0x1000" > "$ENVCFG"
+	if fw_printenv -c "$ENVCFG" current_slot boot_a_success retry_boot_a boot_b_success retry_boot_b > "$M/env.txt" 2> "$M/env.err" && ! grep -qi 'default' "$M/env.err"; then
+		say "U-Boot environment (read only, never written here): $(tr '\n' ' ' < "$M/env.txt")"
+		grep -qx 'current_slot=a' "$M/env.txt" || die "U-Boot's current_slot is not a: installing over the slot U-Boot boots is not what this is for"
+	else
+		die "cannot read a valid U-Boot environment from $ENVDEV: $(tr '\n' ' ' < "$M/env.err")"
+	fi
+else
+	say "no $ENVDEV (test disk): U-Boot environment not looked at"
+fi
+
+# every partition that is not a target must be read-only before the targets are unlocked
+OTHERS=()
+for p in "$SYS/$DISKNAME"/"$DISKNAME"*; do
+	[ -r "$p/partition" ] || continue
+	d=/dev/$(basename "$p")
+	[ "$d" = "$P6" ] || [ "$d" = "$P7" ] || OTHERS+=("$d")
+done
+for b in "${DISKNAME}boot0" "${DISKNAME}boot1"; do
+	[ -b "/dev/$b" ] || continue
+	is_ro "/dev/$b" || die "/dev/$b (eMMC boot area) is not read-only"
+done
+
+step "plan"
+cat << PLAN
+  1. lock ${OTHERS[*]} read-only, unlock $P6 and $P7
+  2. $P7 (rootfs_b, $(($(cat "$SYS/$(basename "$P7")/size") / 2048)) MiB): mkfs.ext4, copy the image root ($((NEED_KB / 1024)) MB),
+     import ${#IMPORTS[@]} item(s) from this boot, write fstab / marker / fw_env.config$([ -n "$CAL" ] && echo ', WiFi calibration into the device tree')
+  3. $([ -n "$STACK" ] && echo "copy the vendor + free-sleep software ($STACK_COPY)" || echo "(no software stack)")
+  4. rebuild the initrd in the new root
+  5. $P6 (boot_b, FAT, kept): copy the vendor kernel from $P4 (read-only) as stock-fitImage, eight-boot-sync
+     writes the Debian FIT image + extlinux.conf (last entry: vendor kernel, root=rootfs_a), old slot-b files removed
+  6. check both file systems, read the FIT image back, lock $P6 and $P7 again
+  NOT touched: U-Boot environment (still boots slot a), ${OTHERS[*]}
+PLAN
+if [ -n "$DRY" ]; then
+	echo
+	say "DRY RUN passed: nothing was written. Install with: eight-install --yes$([ -n "$STACK" ] || echo ' --no-stack')"
+	OK=1
+	exit 0
+fi
+
+# ---------------------------------------------------------------- 1. lock the rest, unlock the targets
+step "1. write protection"
+for d in "${OTHERS[@]}"; do
+	blockdev --setro "$d" || die "cannot set $d read-only"
+done
+DISK_RO_WAS=$(cat "$SYS/$DISKNAME/ro")
+FORCE_RO_WAS=$(cat "$SYS/$DISKNAME/force_ro" 2> /dev/null || true)
+UNLOCKED=1
+if [ -n "$FORCE_RO_WAS" ] && [ "$FORCE_RO_WAS" != 0 ]; then echo 0 > "$SYS/$DISKNAME/force_ro" || die "cannot clear force_ro of $DISK"; fi
+blockdev --setrw "$DISK" || die "cannot make $DISK writable"
+wdev "$P6" && blockdev --setrw "$P6" || die "cannot make $P6 writable"
+wdev "$P7" && blockdev --setrw "$P7" || die "cannot make $P7 writable"
+for d in "${OTHERS[@]}"; do
+	is_ro "$d" || die "$d is not read-only after the targets were unlocked"
+done
+is_ro "$P6" && die "$P6 is still read-only"
+is_ro "$P7" && die "$P7 is still read-only"
+say "read-only: ${OTHERS[*]}; writable: $P6 $P7"
+
+# ---------------------------------------------------------------- 2. the root file system
+step "2. $P7: new ext4 file system"
+wdev "$P7"
+WRITES+=("$P7")
+# features the vendor OS's e2fsprogs (1.46) and kernel (5.15) also know: the slot can be
+# checked and repaired from there
+run mkfs.ext4 -q -F -L rootfs_b -m 1 -O ^orphan_file,^metadata_csum_seed -E lazy_itable_init=0,lazy_journal_init=0 "$P7"
+mkdir -p "$TARGET"
+run mount -t ext4 -o rw,noatime "$P7" "$TARGET"
+
+step "   copying the image root"
+cp -a "$LOWER/." "$TARGET/" || die "copying the image root failed"
+say "copied: $(du -sxm "$TARGET" | cut -f1) MB"
+
+step "   importing from the running system"
+for i in "${IMPORTS[@]}"; do
+	rm -rf "${TARGET:?}$i"
+	mkdir -p "$(dirname "$TARGET$i")"
+	cp -a "$SRC$i" "$TARGET$i" || die "importing $i failed"
+done
+chmod 0700 "$TARGET/etc/NetworkManager/system-connections" 2> /dev/null
+chmod 0600 "$TARGET"/etc/NetworkManager/system-connections/*.nmconnection 2> /dev/null
+[ ! -d "$TARGET/var/lib/tailscale" ] || chmod -R go-rwx "$TARGET/var/lib/tailscale"
+say "imported: ${IMPORTS[*]}"
+
+step "   settings of an installed system"
+mkdir -p "$TARGET/boot/uboot" "$TARGET/persistent" "$TARGET/var/lib/eight-boot" "$TARGET/usr/local/share/eight"
+cat > "$TARGET/etc/fstab" << 'FSTAB'
+# Eight Pod, Debian in slot b (written by eight-install).
+# /boot/uboot is the FAT partition U-Boot reads. It is mounted read-only; eight-boot-sync
+# remounts it read-write while it updates the FIT images. /persistent is shared with the
+# vendor OS of slot a.
+PARTLABEL=rootfs_b  /            ext4  rw,noatime,errors=remount-ro                         0 1
+PARTLABEL=boot_b    /boot/uboot  vfat  ro,noatime,umask=0077,nofail,x-systemd.device-timeout=30s  0 0
+PARTLABEL=persist   /persistent  ext4  rw,noatime,nofail,x-systemd.device-timeout=30s       0 0
+FSTAB
+echo "/dev/mmcblk0boot1 0x0000 0x1000" > "$TARGET/etc/fw_env.config"
+# the host name of the vendor OS (the image's own says "ram")
+HN=
+[ -z "$STOCK" ] || HN=$(head -n 1 "$STOCK/etc/hostname" 2> /dev/null | tr -cd 'A-Za-z0-9-' | cut -c1-63)
+[ -n "$HN" ] || HN=eight-pod
+echo "$HN" > "$TARGET/etc/hostname"
+if grep -q '^127\.0\.1\.1[[:space:]]' "$TARGET/etc/hosts" 2> /dev/null; then
+	sed -i "s/^127\.0\.1\.1[[:space:]].*/127.0.1.1\t$HN/" "$TARGET/etc/hosts"
+else
+	printf '127.0.1.1\t%s\n' "$HN" >> "$TARGET/etc/hosts"
+fi
+say "host name: $HN"
+rm -f "$TARGET/etc/machine-id" "$TARGET/var/lib/dbus/machine-id"
+tr -d - < /proc/sys/kernel/random/uuid > "$TARGET/etc/machine-id"
+chmod 0444 "$TARGET/etc/machine-id"
+mkdir -p "$TARGET/etc/systemd/journald.conf.d"
+cat > "$TARGET/etc/systemd/journald.conf.d/20-installed.conf" << 'JOURNAL'
+# Installed system: keep the journal across boots (a boot that failed can be read later,
+# also from the vendor OS: journalctl -D <rootfs_b>/var/log/journal).
+[Journal]
+Storage=persistent
+SystemMaxUse=200M
+JOURNAL
+mkdir -p "$TARGET/var/log/journal"
+if [ -n "$TEST_FDT" ]; then
+	install -m 0644 "$TEST_FDT" "$TARGET/boot/dtb/test.dtb"
+	sed -i 's|^U_BOOT_FDT=.*|U_BOOT_FDT="/boot/dtb/test.dtb"|' "$TARGET/etc/default/u-boot"
+	say "TEST: boot menu uses /boot/dtb/test.dtb"
+fi
+if [ -n "$TEST_APPEND" ]; then
+	sed -i "s|^U_BOOT_PARAMETERS=\"\(.*\)\"|U_BOOT_PARAMETERS=\"\1 $TEST_APPEND\"|" "$TARGET/etc/default/u-boot"
+	say "TEST: extra kernel arguments: $TEST_APPEND"
+fi
+# WiFi calibration: without it mt76 transmits at 3 dBm (the chip's own data is nearly empty)
+CALDONE=no
+BOARD_DTB=$TARGET/boot/dtb/mt8365-eight-pod.dtb
+if [ -n "$CAL" ] && [ -f "$BOARD_DTB" ]; then
+	install -m 0644 "$CAL" "$TARGET/usr/local/share/eight/EEPROM_MT7663.bin"
+	cp "$BOARD_DTB" "$M/board.dtb"
+	if EIGHT_WIFI_MAC=${EIGHT_WIFI_MAC:-} "$SRC/usr/local/sbin/eight-wifi-cal" "$M/board.dtb" "$CAL" && dtc -I dtb -O dtb -o /dev/null "$M/board.dtb" 2> /dev/null; then
+		install -m 0644 "$M/board.dtb" "$BOARD_DTB"
+		CALDONE=yes
+	else
+		say "WARNING: eight-wifi-cal failed: the device tree is left as it is (WiFi works, at low transmit power)"
+	fi
+else
+	say "WARNING: no calibration data (vendor /lib/firmware/EEPROM_MT7663.bin): WiFi works, at low transmit power"
+fi
+{
+	echo "# Eight Pod: Debian installed in slot b by eight-install. Its presence switches"
+	echo "# eight-boot-sync and eight-fw-setenv from 'RAM image' to 'installed system'."
+	echo "installer=$VERSION"
+	echo "installed=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	echo "kernel=$(ls "$TARGET/lib/modules" | tr '\n' ' ')"
+	echo "root=PARTLABEL=rootfs_b"
+	echo "boot=PARTLABEL=boot_b"
+	echo "wifi_calibration=$CALDONE"
+} > "$TARGET/etc/eight-installed"
+
+# ---------------------------------------------------------------- 3. the software stack
+STACKDONE=no
+if [ -n "$STACK" ]; then
+	step "3. software stack: $STACK_COPY"
+	"$STACK_COPY" "$STOCK" "$TARGET" || die "$STACK_COPY failed"
+	"$STACK_COPY" --check "$TARGET" || die "$STACK_COPY --check does not accept the new root"
+	if [ -e "$TARGET/etc/systemd/system/eight-stack.target" ] || [ -e "$TARGET/usr/lib/systemd/system/eight-stack.target" ]; then
+		systemctl --root="$TARGET" enable eight-stack.target || die "cannot enable eight-stack.target"
+		STACKDONE=yes
+	else
+		die "$STACK_COPY ran, but the new root has no eight-stack.target"
+	fi
+	echo "stack=$STACKDONE" >> "$TARGET/etc/eight-installed"
+	say "root file system now: $(df -m --output=used "$TARGET" | tail -n 1 | tr -d ' ') MB used, $(df -m --output=avail "$TARGET" | tail -n 1 | tr -d ' ') MB free"
+else
+	step "3. software stack: not copied"
+	echo "stack=no" >> "$TARGET/etc/eight-installed"
+fi
+
+# ---------------------------------------------------------------- 4. initrd + boot partition
+step "4. initrd"
+run mount -t proc proc "$TARGET/proc"
+run mount -t sysfs -o ro sysfs "$TARGET/sys"
+run mount --rbind /dev "$TARGET/dev"
+run mount -t tmpfs -o mode=0755 tmpfs "$TARGET/run"
+run mount -t tmpfs tmpfs "$TARGET/tmp"
+inroot() { chroot "$TARGET" /usr/bin/env -i PATH="$PATH" HOME=/root LC_ALL=C TERM=dumb "$@"; }
+inroot env EIGHT_BOOT_SYNC_SKIP=1 update-initramfs -u -k all || die "update-initramfs failed in the new root"
+inroot u-boot-update || die "u-boot-update failed in the new root"
+# (exit status 3 = the newest kernel has no WiFi module and an older one is the default)
+inroot env EIGHT_BOOT_SYNC_SKIP=1 /usr/local/sbin/eight-menu-guard --no-arm
+case $? in 0 | 3) ;; *) die "eight-menu-guard does not accept the new root's boot menu" ;; esac
+for k in "$TARGET"/boot/vmlinuz-*; do
+	v=${k##*/vmlinuz-}
+	[ -s "$TARGET/boot/initrd.img-$v" ] || die "no initrd for kernel $v in the new root"
+	say "kernel $v: initrd $(($(stat -c %s "$TARGET/boot/initrd.img-$v") / 1048576)) MB, mt7663s module: $(ls "$TARGET/lib/modules/$v/updates/dkms/" 2> /dev/null | grep -c mt7663s)"
+done
+[ -z "$POST_HOOK" ] || { step "   post hook: $POST_HOOK"; "$POST_HOOK" "$TARGET" || die "$POST_HOOK failed"; }
+
+step "5. $P6 (boot_b)"
+wdev "$P6"
+if ! fsck.vfat -n "$P6" > "$M/fsck-vfat-before.log" 2>&1; then
+	sed 's/^/    /' "$M/fsck-vfat-before.log"
+	# a set dirty bit alone (not unmounted cleanly once) is cleared by the unmount below
+	grep -v -i -e 'dirty bit' -e 'not properly unmounted' -e 'automatically removing dirty' -e '^fsck.fat' -e '^ *[0-9]) ' -e 'files, .* clusters' -e '^$' -e 'Leaving filesystem unchanged' -e '^\[' "$M/fsck-vfat-before.log" | grep -q . &&
+		die "$P6: the FAT file system has errors before anything was written; repair it from the vendor OS first"
+	say "$P6: only the dirty bit is set; going on"
+fi
+WRITES+=("$P6")
+run mount -t vfat -o rw,noatime,umask=0077 "$P6" "$TARGET/boot/uboot"
+say "on boot_b before: $(cd "$TARGET/boot/uboot" && find . -type f | sed 's|^\./||' | sort | tr '\n' ' ')"
+# (everything but stock-fitImage goes: the vendor's old slot b kernel, files of boot tests.
+# The old menu files are kept in /var/lib/eight-boot/before-install of the new root.)
+mkdir -p "$TARGET/var/lib/eight-boot/before-install"
+( cd "$TARGET/boot/uboot" && find . -type f -size -64k -path './extlinux/*' | while read -r o; do cp "$o" "$TARGET/var/lib/eight-boot/before-install/$(echo "${o#./}" | tr '/' '_')"; done ) || true
+# The vendor kernel as the last menu entry: when U-Boot cannot load a Debian FIT image
+# (sha256 mismatch, file missing) it goes on to the next label instead of stopping at its
+# prompt. A byte copy of boot_a:/fitImage; boot_a is read, never written.
+mkdir -p "$M/boota" "$TARGET/var/lib/eight-boot/fit"
+run mount -t vfat -o ro "$P4" "$M/boota"
+[ -s "$M/boota/fitImage" ] || die "no fitImage on $P4 (boot_a): cannot make the vendor fallback entry"
+mkimage -l "$M/boota/fitImage" > "$M/stockfit-l.log" 2>&1 || die "boot_a:/fitImage is not a FIT image mkimage accepts"
+SF=$TARGET/boot/uboot/stock-fitImage
+SFSUM=$(sha256sum < "$M/boota/fitImage" | cut -d' ' -f1)
+if [ -f "$SF" ] && [ "$(dd if="$SF" bs=1M iflag=direct 2> /dev/null | sha256sum | cut -d' ' -f1)" = "$SFSUM" ]; then
+	SFHOW="already on boot_b, read back and compared with boot_a:/fitImage"
+else
+	[ ! -e "$SF" ] || say "stock-fitImage on boot_b is not boot_a's fitImage: replacing it"
+	cp "$M/boota/fitImage" "$SF.new" && sync "$SF.new" || die "copying the vendor kernel to boot_b failed"
+	SFBACK=$(dd if="$SF.new" bs=1M iflag=direct 2> /dev/null | sha256sum | cut -d' ' -f1)
+	[ "$SFBACK" = "$SFSUM" ] || die "stock-fitImage reads back from boot_b with a different sha256"
+	run mv -f "$SF.new" "$SF"
+	SFHOW="byte copy of boot_a:/fitImage, sha256 read back ok"
+fi
+printf '%s\n%s\n' "$SFSUM" "$(stat -c %s "$SF")" > "$TARGET/var/lib/eight-boot/fit/stock-fitImage.sha256"
+run umount "$M/boota"
+say "stock-fitImage: $(($(stat -c %s "$SF") / 1024)) kB, $SFHOW"
+inroot /usr/local/sbin/eight-boot-sync --purge-foreign --verify || die "eight-boot-sync failed"
+( cd "$TARGET/boot/uboot" && find . -type f \( -name '*.itb' -o -name stock-fitImage \) -exec sha256sum {} + ) > "$M/fit.sha256"
+grep -q '\.itb$' "$M/fit.sha256" || die "no Debian FIT image on boot_b after eight-boot-sync"
+grep -q 'stock-fitImage$' "$M/fit.sha256" || die "stock-fitImage is gone from boot_b after eight-boot-sync"
+grep -q '^label stock-fallback$' "$TARGET/boot/uboot/extlinux/extlinux.conf" || die "extlinux.conf on boot_b has no stock-fallback entry"
+[ "$(sed -n 's/^label //p' "$TARGET/boot/uboot/extlinux/extlinux.conf" | tail -n 1)" = stock-fallback ] || die "stock-fallback is not the last entry of extlinux.conf on boot_b"
+! grep -qvE '^(default [^ ]+|label [^ ]+|   kernel /[^ ]+|   append .*)$' "$TARGET/boot/uboot/extlinux/extlinux.conf" || die "extlinux.conf on boot_b has a line that is not default/label/kernel/append"
+cp "$TARGET/boot/uboot/extlinux/extlinux.conf" "$M/extlinux.conf"
+BOOTB_FREE=$(df -m --output=avail "$TARGET/boot/uboot" | tail -n 1 | tr -d ' ')
+ROOT_USED=$(df -m --output=used "$TARGET" | tail -n 1 | tr -d ' ')
+ROOT_FREE=$(df -m --output=avail "$TARGET" | tail -n 1 | tr -d ' ')
+# the kexec rehearsal from the vendor OS boots exactly these (same bytes as inside the FIT)
+DEFREL=$(cat "$TARGET/var/lib/eight-boot/default-kernel" 2> /dev/null || ls "$TARGET/lib/modules" | tail -n 1)
+DEFDTB=$(. "$TARGET/etc/default/u-boot"; echo "$U_BOOT_FDT")
+DEFARGS=$(awk '$1 == "append" { $1 = ""; sub(/^[ \t]+/, ""); print; exit }' "$M/extlinux.conf")
+
+# ---------------------------------------------------------------- 6. checks, lock
+step "6. checks"
+sync
+cp "$LOG" "$TARGET/var/log/eight-install.log" 2> /dev/null
+run umount "$TARGET/boot/uboot"
+for m in "$TARGET/dev" "$TARGET/proc" "$TARGET/sys" "$TARGET/run" "$TARGET/tmp"; do umount -R "$m" 2> /dev/null || umount -Rl "$m"; done
+run umount "$TARGET"
+e2fsck -fn "$P7" > "$M/e2fsck.log" 2>&1 || { sed 's/^/    /' "$M/e2fsck.log"; die "$P7: e2fsck found errors in the new root file system"; }
+say "$P7: e2fsck clean ($(tail -n 1 "$M/e2fsck.log"))"
+fsck.vfat -n "$P6" > "$M/fsck-vfat.log" 2>&1 || { sed 's/^/    /' "$M/fsck-vfat.log"; die "$P6: fsck.vfat found errors after the sync"; }
+say "$P6: fsck.vfat clean ($(tail -n 1 "$M/fsck-vfat.log"))"
+mkdir -p "$M/bootb"
+run mount -t vfat -o ro "$P6" "$M/bootb"
+( cd "$M/bootb" && sha256sum -c "$M/fit.sha256" ) > "$M/fit-check.log" 2>&1 || { sed 's/^/    /' "$M/fit-check.log"; die "a FIT image on boot_b does not read back as written"; }
+cmp -s "$M/bootb/extlinux/extlinux.conf" "$M/extlinux.conf" || die "extlinux.conf on boot_b does not read back as written"
+for f in "$M"/bootb/*.itb "$M"/bootb/stock-fitImage; do
+	mkimage -l "$f" > "$M/mkimage-l.log" 2>&1 || die "mkimage -l rejects $f read back from boot_b"
+	say "boot_b: ${f##*/} $(($(stat -c %s "$f") / 1048576)) MB, sha256 read back ok, $(grep -c 'Hash value' "$M/mkimage-l.log") image hashes"
+done
+say "boot_b: extlinux.conf:"
+sed 's/^/    /' "$M/bootb/extlinux/extlinux.conf"
+run umount "$M/bootb"
+for d in "${OTHERS[@]}"; do
+	is_ro "$d" || die "$d lost its read-only flag during the install"
+done
+umount_all
+relock
+
+step "done"
+cat << DONE
+  written: ${WRITES[*]} - nothing else. U-Boot environment untouched: U-Boot still boots slot a.
+  rootfs_b: ${ROOT_USED} MB used, ${ROOT_FREE} MB free.  boot_b: ${BOOTB_FREE} MB free.
+  software stack copied: $STACKDONE.  WiFi calibration in the device tree: $CALDONE.
+  boot_b menu: Debian first; last entry stock-fallback = the vendor kernel with root=rootfs_a.
+  To rehearse from the vendor OS (kexec, U-Boot environment untouched), boot from rootfs_b:
+      kernel   /boot/vmlinuz-$DEFREL
+      initrd   /boot/initrd.img-$DEFREL
+      dtb      $DEFDTB
+      append   $DEFARGS
+  (the same three are inside the FIT image on boot_b: install/fit-extract.py gets them out)
+DONE
+OK=1
+exit 0

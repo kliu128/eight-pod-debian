@@ -1,15 +1,226 @@
 #!/bin/sh
-# eight-fw-setenv NAME [VALUE]
+# eight-fw-setenv NAME VALUE     set one U-Boot environment variable
+# eight-fw-setenv --show         print the variables this script may write, as stored now
 #
 # The ONE place through which this system writes the U-Boot environment
-# (eight-boot-trial is the only caller).
+# (eight-boot-trial and the boot health services call it; nothing else does).
 #
-# RAM image: a stub. Nothing here touches the flash. It only records what it was
-# asked to write, one call per line, in /run/eight-fw-setenv.log. The real fw_setenv
-# (u-boot-tools / libubootenv-tool) is not installed and is never called.
+# RAM image (no /etc/eight-installed): a stub. Nothing here touches the flash; the call is
+# only recorded, one per line, in /run/eight-fw-setenv.log.
 #
-# Real install on the Debian slot: replace the last line by
-#     exec fw_setenv "$@"
-# once /etc/fw_env.config and the variable names in /etc/default/eight-boot have
-# been checked against the vendor environment.
-printf '%s\n' "$*" >> /run/eight-fw-setenv.log
+# Installed system (/etc/eight-installed exists): a real write, with fw_setenv
+# (libubootenv-tool) and /etc/fw_env.config, which eight-install wrote:
+#     /dev/mmcblk0boot1 0x0000 0x1000        (one copy: 4-byte CRC32, then NAME=VALUE\0 ...)
+#   - only these variables, and only these values:
+#         boot_b_success 0|1     retry_boot_b 0..9     current_slot a|b
+#   - the stored environment is read first and must be valid: CRC correct, and both
+#     bootcmd and current_slot present. fw_setenv itself falls back to its built-in
+#     defaults on a bad CRC and would then write those over the vendor environment, so a
+#     bad environment is never written to from here.
+#   - the bytes about to be replaced are saved under /var/lib/eight-boot/env/ first
+#   - the eMMC boot partition is write-protected (force_ro); the protection is lifted for
+#     the one write only
+#   - afterwards the environment is read back from the device (not from the page cache):
+#     CRC valid, the variable has the new value, every other variable is unchanged. If
+#     not, the saved bytes are written back.
+# A corrupt environment makes U-Boot use its compiled-in one, which boots the vendor slot a.
+#
+# Exit status: 0 written (or already had that value), 1 failed, 2 refused / usage.
+# Tests: EIGHT_FW_ENV_CONFIG=<file> uses another fw_env.config, EIGHT_FW_FORCE=1 acts as
+# on an installed system.
+LOG=/run/eight-fw-setenv.log
+STATE=${EIGHT_BOOT_STATE:-/var/lib/eight-boot}
+CFG=${EIGHT_FW_ENV_CONFIG:-/etc/fw_env.config}
+KEEP_BACKUPS=20
+PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+
+say() { echo "eight-fw-setenv: $*" >&2; }
+rec() { printf '%s\n' "$*" >> "$LOG" 2> /dev/null || true; }
+
+if [ ! -e /etc/eight-installed ] && [ -z "${EIGHT_FW_FORCE:-}" ]; then
+	# RAM image: record only
+	printf '%s\n' "$*" >> "$LOG"
+	exit 0
+fi
+
+usage() {
+	echo "usage: eight-fw-setenv NAME VALUE | eight-fw-setenv --show" >&2
+	exit 2
+}
+
+# ---------------------------------------------------------------- where the environment is
+[ -r "$CFG" ] || { say "no $CFG"; exit 1; }
+NARGS=$#
+A1=${1:-}
+A2=${2:-}
+# first line that is not a comment: device offset size
+# shellcheck disable=SC2046
+set -- $(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$CFG" | head -n 1)
+DEV=${1:-} OFF=${2:-} SIZE=${3:-}
+[ -n "$DEV" ] && [ -n "$OFF" ] && [ -n "$SIZE" ] || { say "cannot parse $CFG (want: device offset size)"; exit 1; }
+OFF=$((OFF)) SIZE=$((SIZE))
+[ "$SIZE" -ge 64 ] && [ "$SIZE" -le 1048576 ] || { say "$CFG: implausible environment size $SIZE"; exit 1; }
+[ -e "$DEV" ] || { say "$DEV (from $CFG) does not exist"; exit 1; }
+command -v fw_setenv > /dev/null && command -v fw_printenv > /dev/null || { say "fw_setenv / fw_printenv not installed (libubootenv-tool)"; exit 1; }
+
+T=$(mktemp -d /run/eight-fw-setenv.XXXXXX) || { say "mktemp failed"; exit 1; }
+RO_FILE=
+RO_WAS=
+BLK_WAS=
+protect() { # put the write protection back
+	if [ -n "$RO_FILE" ] && [ -n "$RO_WAS" ]; then echo "$RO_WAS" > "$RO_FILE" 2> /dev/null; RO_WAS=; fi
+	if [ "$BLK_WAS" = 1 ]; then blockdev --setro "$DEV" 2> /dev/null; BLK_WAS=; fi
+}
+cleanup() {
+	protect
+	rm -rf "$T"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+read_env() { # $1 = file to write the raw environment to
+	dd if="$DEV" of="$1" bs=4096 iflag=skip_bytes,count_bytes skip="$OFF" count="$SIZE" 2> /dev/null &&
+		[ "$(stat -c %s "$1")" = "$SIZE" ]
+}
+read_env_medium() { # the same, past the page cache where the device allows it
+	dd if="$DEV" of="$1" bs=4096 iflag=direct,skip_bytes,count_bytes skip="$OFF" count="$SIZE" 2> /dev/null &&
+		[ "$(stat -c %s "$1")" = "$SIZE" ] || read_env "$1"
+}
+crc_ok() { # $1 = raw environment: stored CRC32 (little endian) == CRC32 of the rest
+	# (the last 8 bytes of a gzip stream are CRC32 and length of the data, little endian)
+	_s=$(od -An -tx1 -N4 "$1" | tr -d ' \n')
+	_c=$(tail -c +5 "$1" | gzip -1 -c | tail -c 8 | od -An -tx1 -N4 | tr -d ' \n')
+	[ -n "$_s" ] && [ "$_s" = "$_c" ]
+}
+vars() { # $1 = raw environment: NAME=VALUE lines, in stored order (ends at the first empty string)
+	tail -c +5 "$1" | tr '\0' '\n' | sed '/^$/q' | sed '/^$/d'
+}
+value() { # $1 = raw environment, $2 = name
+	vars "$1" | sed -n "s/^$2=//p" | head -n 1
+}
+valid() { # $1 = raw environment, $2 = what to call it
+	crc_ok "$1" || { say "$2: BAD CRC - this is not a valid U-Boot environment"; return 1; }
+	vars "$1" | grep -q '^bootcmd=' || { say "$2: no bootcmd variable"; return 1; }
+	vars "$1" | grep -q '^current_slot=' || { say "$2: no current_slot variable"; return 1; }
+	return 0
+}
+
+# ---------------------------------------------------------------- --show
+if [ "$A1" = --show ]; then
+	read_env "$T/now" || { say "cannot read $SIZE bytes at $OFF of $DEV"; exit 1; }
+	valid "$T/now" "environment in $DEV" || exit 1
+	echo "eight-fw-setenv: $DEV offset $OFF size $SIZE: CRC ok, $(vars "$T/now" | wc -l) variables"
+	for n in current_slot boot_a_success retry_boot_a boot_b_success retry_boot_b force_recovery; do
+		echo "  $n=$(value "$T/now" "$n")"
+	done
+	exit 0
+fi
+
+[ "$NARGS" = 2 ] || usage
+NAME=$A1 VALUE=$A2
+case "$NAME=$VALUE" in
+boot_b_success=[01] | retry_boot_b=[0-9] | current_slot=[ab]) ;;
+*)
+	say "REFUSED: $NAME=$VALUE (allowed: boot_b_success 0|1, retry_boot_b 0..9, current_slot a|b)"
+	rec "REFUSED $NAME $VALUE"
+	exit 2
+	;;
+esac
+
+# one writer at a time
+exec 8> /run/eight-fw-setenv.lock
+flock -w 60 8 || { say "could not lock /run/eight-fw-setenv.lock"; exit 1; }
+
+# ---------------------------------------------------------------- read and check first
+read_env "$T/before" || { say "cannot read $SIZE bytes at $OFF of $DEV"; rec "FAILED $NAME $VALUE (read)"; exit 1; }
+valid "$T/before" "environment in $DEV" || {
+	say "NOT WRITING: the stored environment must be valid before it is changed"
+	rec "FAILED $NAME $VALUE (stored environment invalid)"
+	exit 1
+}
+# fw_printenv must see the same environment (same device, offset and size)
+P=$(fw_printenv -c "$CFG" -n current_slot 2> "$T/printenv.err") || P=
+if [ "$P" != "$(value "$T/before" current_slot)" ]; then
+	say "NOT WRITING: fw_printenv -c $CFG reads current_slot='$P', the stored bytes say '$(value "$T/before" current_slot)'"
+	sed 's/^/    /' "$T/printenv.err" >&2
+	rec "FAILED $NAME $VALUE (fw_printenv disagrees)"
+	exit 1
+fi
+OLD=$(value "$T/before" "$NAME")
+if [ "$OLD" = "$VALUE" ]; then
+	say "$NAME is already $VALUE: nothing written"
+	rec "$NAME $VALUE (unchanged)"
+	exit 0
+fi
+
+# ---------------------------------------------------------------- keep what is replaced
+mkdir -p "$STATE/env" || { say "cannot create $STATE/env"; exit 1; }
+[ -e "$STATE/env/first.bin" ] || cp "$T/before" "$STATE/env/first.bin"
+B="$STATE/env/before-$(date -u +%Y%m%dT%H%M%SZ)-$$.bin"
+cp "$T/before" "$B" && sync "$B" || { say "NOT WRITING: could not save the current environment to $B"; rec "FAILED $NAME $VALUE (backup)"; exit 1; }
+# shellcheck disable=SC2012
+ls -1t "$STATE"/env/before-*.bin 2> /dev/null | tail -n +$((KEEP_BACKUPS + 1)) | while read -r f; do rm -f "$f"; done
+
+# ---------------------------------------------------------------- write
+unprotect() {
+	b=$(basename "$(readlink -f "$DEV")")
+	case "$b" in
+	mmcblk*boot*)
+		RO_FILE=/sys/class/block/$b/force_ro
+		if [ -w "$RO_FILE" ]; then
+			RO_WAS=$(cat "$RO_FILE")
+			echo 0 > "$RO_FILE" || { say "cannot lift force_ro of $b"; return 1; }
+		else
+			RO_FILE=
+		fi
+		;;
+	esac
+	if [ -b "$DEV" ]; then
+		BLK_WAS=$(blockdev --getro "$DEV" 2> /dev/null)
+		[ "$BLK_WAS" != 1 ] || blockdev --setrw "$DEV" || { say "cannot make $DEV writable"; return 1; }
+	fi
+	return 0
+}
+restore() { # write the saved bytes back
+	say "writing the saved environment back ($B)"
+	dd if="$B" of="$DEV" bs=4096 oflag=seek_bytes seek="$OFF" conv=notrunc,fsync 2> /dev/null
+	read_env "$T/restored" && cmp -s "$T/restored" "$B" && { say "restored: the environment is as it was"; return 0; }
+	say "RESTORE FAILED: $DEV does not hold the saved environment. The copy is $B"
+	return 1
+}
+
+unprotect || { protect; rec "FAILED $NAME $VALUE (write protection)"; exit 1; }
+RC=0
+fw_setenv -c "$CFG" "$NAME" "$VALUE" > "$T/setenv.out" 2>&1 || RC=$?
+sync
+protect
+
+# ---------------------------------------------------------------- read back
+FAIL=
+if [ "$RC" != 0 ]; then
+	FAIL="fw_setenv exit status $RC: $(tr '\n' ' ' < "$T/setenv.out")"
+elif ! read_env_medium "$T/after"; then
+	FAIL="cannot read the environment back"
+elif ! crc_ok "$T/after"; then
+	FAIL="bad CRC after the write"
+elif [ "$(value "$T/after" "$NAME")" != "$VALUE" ]; then
+	FAIL="$NAME reads '$(value "$T/after" "$NAME")' after the write"
+else
+	vars "$T/before" | grep -v "^$NAME=" | sort > "$T/b.txt"
+	vars "$T/after" | grep -v "^$NAME=" | sort > "$T/a.txt"
+	cmp -s "$T/b.txt" "$T/a.txt" || FAIL="other variables changed: $(diff "$T/b.txt" "$T/a.txt" | grep -c '^[<>]') line(s) differ"
+fi
+if [ -n "$FAIL" ]; then
+	say "WRITE FAILED: $FAIL"
+	if read_env "$T/now" && cmp -s "$T/now" "$T/before"; then
+		say "the stored environment is unchanged"
+	else
+		unprotect && restore
+		protect
+	fi
+	rec "FAILED $NAME $VALUE ($FAIL)"
+	exit 1
+fi
+say "$NAME: $OLD -> $VALUE (verified; $(vars "$T/after" | wc -l) variables, CRC ok; previous bytes in $B)"
+rec "$NAME $VALUE"
+exit 0

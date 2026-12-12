@@ -1,0 +1,218 @@
+#!/bin/sh
+# eight-slot: which slot U-Boot boots (installed system).
+#
+#   eight-slot status              what runs, the U-Boot slot variables, what the next boot
+#                                  will be, and how this boot is doing
+#   eight-slot stock [--reboot]    next boot: the stock OS (current_slot=a). With --reboot,
+#                                  reboot into it now.
+#   eight-slot debian [--force]    next boot: Debian (retry_boot_b=3, boot_b_success=0, then
+#                                  current_slot=b). Refused when the boot partition of slot b
+#                                  has nothing for U-Boot to boot, unless --force.
+#
+# Slot a is the stock OS and is never written to; its variables (boot_a_success,
+# retry_boot_a) are never touched. Slot b is Debian. boot_b_success stays 0, so U-Boot
+# counts every boot of slot b (retry_boot_b) and goes back to slot a by itself when the
+# counter runs out; eight-boot-health puts the counter back to 3 in each boot that proves
+# itself. "eight-slot stock" therefore only has to point current_slot at slot a.
+#
+# What U-Boot does by itself (vendor U-Boot, read from its code and environment):
+#   - it starts the hardware watchdog (16 s) and leaves it running when the kernel starts: a
+#     kernel that hangs before it feeds the watchdog is reset, and that boot has been counted
+#   - when the default entry of slot b's menu does not load (image missing or damaged, bad
+#     checksum), it tries the other entries in file order; the last one, stock-fallback, is
+#     the vendor kernel with the stock root. The stock OS then runs while current_slot is
+#     still b and retry_boot_b is one lower.
+# So "which OS is running" and "current_slot" are two different things: status shows both.
+#
+# All writes go through /usr/local/sbin/eight-fw-setenv (one variable per call, in an order
+# in which every intermediate state still boots what it booted before) and are read back.
+# In the RAM test system this command changes nothing: a reset there boots the stock OS anyway.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+LIB=/usr/local/lib/eight/policy.sh
+SETENV=/usr/local/sbin/eight-fw-setenv
+UBOOT_DIR=${EIGHT_UBOOT_DIR:-/boot/uboot}
+
+# (never fails: the result of this command must not depend on whether its output could be
+# printed, e.g. when the session that started it has gone away)
+say() {
+	echo "eight-slot: $*" 2> /dev/null
+	return 0
+}
+[ -r "$LIB" ] || { say "$LIB is missing"; exit 1; }
+. "$LIB"
+e8_settings
+
+readvars() {
+	CS=$(e8_getenv current_slot)
+	SA=$(e8_getenv "boot_${EIGHT_STOCK_SLOT}_success")
+	RA=$(e8_getenv "retry_boot_${EIGHT_STOCK_SLOT}")
+	SB=$(e8_getenv "$EIGHT_VAR_SUCCESS")
+	RB=$(e8_getenv "$EIGHT_VAR_RETRY")
+	FR=$(e8_getenv force_recovery)
+	[ -n "$CS" ]
+}
+showvars() { # $1 = prefix
+	echo "$1current_slot=$CS boot_${EIGHT_STOCK_SLOT}_success=$SA retry_boot_${EIGHT_STOCK_SLOT}=$RA $EIGHT_VAR_SUCCESS=$SB $EIGHT_VAR_RETRY=$RB force_recovery=${FR:-unset}"
+	echo "$1next boot: $(e8_predict "$CS" "$SA" "$RA" "$SB" "$RB" "$FR")"
+}
+rootpart() { # label and device of the running root
+	_mm=$(mountpoint -d / 2> /dev/null) || { echo "unknown"; return; }
+	for _d in /sys/class/block/*; do
+		[ "$(cat "$_d/dev" 2> /dev/null)" = "$_mm" ] || continue
+		_l=$(sed -n 's/^PARTNAME=//p' "$_d/uevent" 2> /dev/null)
+		echo "${_l:-no label} (${_d##*/})"
+		return
+	done
+	echo "not a partition ($_mm)"
+}
+# Debian is what runs here (this script is part of it). Say so when U-Boot's current_slot
+# tells a different story.
+slotnote() { # $1 = prefix; needs readvars
+	[ "$CS" = "$EIGHT_SLOT" ] && return 0
+	echo "$1NOTE: Debian is running although current_slot=$CS: this boot was started from the stock OS"
+	echo "$1  (kexec), or the slot was switched during this boot (eight-slot stock, eight-return.sh)."
+	echo "$1  The next boot is what 'next boot' says above; eight-boot-health leaves the retry"
+	echo "$1  counter alone while current_slot is not $EIGHT_SLOT."
+}
+setvar() { # $1 = name, $2 = value; skips a variable that already has the value
+	if [ "$(e8_getenv "$1")" = "$2" ]; then
+		say "$1 is already $2"
+		return 0
+	fi
+	"$SETENV" "$1" "$2" || { say "ERROR: $SETENV $1 $2 failed (status $?)"; return 1; }
+	_got=$(e8_getenv "$1")
+	if [ "$_got" != "$2" ]; then
+		say "ERROR: wrote $1=$2 but read back '$_got'"
+		return 1
+	fi
+	say "wrote $1=$2"
+	return 0
+}
+need_installed() {
+	e8_installed && return 0
+	say "this is the RAM test system (no $E8_MARK): nothing here reads or writes the U-Boot"
+	say "  environment, and a reset boots the stock OS anyway. Nothing changed."
+	exit "$1"
+}
+# What would U-Boot find in slot b's boot partition? Prints lines:
+#   "P <problem>"  U-Boot could not boot Debian from it
+#   "N <note>"     worth knowing, not a reason to refuse
+#   "I <text>"     what the default entry is
+# (device/slot-hub.sh has the same check for the stock side.)
+menu_check() { # $1 = directory holding the files of boot_b
+	_c=$1/extlinux/extlinux.conf
+	[ -s "$_c" ] || { echo "P no $_c"; return; }
+	_d=$(awk '$1 == "default" { print $2; exit }' "$_c")
+	# label TAB kernel TAB length of append TAB append, in file order
+	_m=$(awk '
+		function flush() { if (l != "") print l "\t" k "\t" length(a) "\t" a }
+		$1 == "label" { flush(); l = $2; k = "-"; a = ""; next }
+		l != "" && ($1 == "kernel" || $1 == "linux") { k = $2 }
+		l != "" && $1 == "append" { $1 = ""; sub(/^[ \t]+/, ""); a = $0 }
+		END { flush() }' "$_c")
+	[ -n "$_d" ] || _d=$(printf '%s\n' "$_m" | head -n 1 | cut -f1)
+	_line=$(printf '%s\n' "$_m" | awk -F'\t' -v w="$_d" '$1 == w { print; exit }')
+	[ -n "$_line" ] || { echo "P $_c has no entry '$_d' (its default)"; return; }
+	_k=$(printf '%s\n' "$_line" | cut -f2)
+	_len=$(printf '%s\n' "$_line" | cut -f3)
+	_a=$(printf '%s\n' "$_line" | cut -f4)
+	if [ "$_k" = - ]; then echo "P $_c names no kernel for its default entry '$_d'"; return; fi
+	if [ ! -s "$1/${_k#/}" ]; then echo "P $_c names $_k, which is not in $1"; return; fi
+	if command -v od > /dev/null 2>&1 && [ "$(od -An -tx1 -N4 "$1/${_k#/}" | tr -d ' \n')" != d00dfeed ]; then
+		echo "P $_k is not a FIT image (it does not start with the FIT magic)"
+	fi
+	[ "${_len:-0}" -le 255 ] || echo "P the append line of '$_d' has $_len characters: this U-Boot fails an entry above 255"
+	case "$_a" in *rootfs_b*) ;; *) echo "N the default entry does not name rootfs_b (append: ${_a:-none})" ;; esac
+	# the last entry is the way back when the default one does not load
+	_last=$(printf '%s\n' "$_m" | tail -n 1)
+	_ll=$(printf '%s\n' "$_last" | cut -f1)
+	_lk=$(printf '%s\n' "$_last" | cut -f2)
+	case "$(printf '%s\n' "$_last" | cut -f4)" in
+	*rootfs_a*)
+		if [ "$_ll" = "$_d" ] || [ ! -s "$1/${_lk#/}" ]; then
+			echo "N the last entry ($_ll) names $_lk, which is not there: no way back to the stock OS in the same boot if the Debian image does not load"
+		fi
+		;;
+	*) echo "N the menu does not end with an entry for the stock OS (stock-fallback): if the Debian image does not load, U-Boot has nothing else to try in that boot" ;;
+	esac
+	echo "I default entry '$_d': $_k; last entry: $_ll"
+}
+check_boot_b() {
+	mountpoint -q "$UBOOT_DIR" 2> /dev/null || { echo "P $UBOOT_DIR (the boot partition of slot b) is not mounted"; return; }
+	menu_check "$UBOOT_DIR"
+}
+problems() { printf '%s\n' "$1" | sed -n 's/^P //p'; }
+notes() { printf '%s\n' "$1" | sed -n 's/^N //p'; }
+
+case "${1:-}" in
+status)
+	if ! e8_installed; then
+		say "RAM test system (no $E8_MARK): the U-Boot environment is not used here; a reset boots the stock OS"
+		exit 0
+	fi
+	echo "  running: the installed Debian, kernel $(uname -r), root $(rootpart), up $(e8_up)s"
+	if readvars; then
+		showvars "  "
+		slotnote "  "
+	else
+		echo "  U-Boot environment: NOT READABLE (fw_printenv; /etc/fw_env.config)"
+	fi
+	r=$(check_boot_b)
+	p=$(problems "$r" | head -n 1)
+	echo "  boot partition of slot b: ${p:-ok ($(printf '%s\n' "$r" | sed -n 's/^I //p'))}"
+	problems "$r" | sed -n '2,$p' | sed 's/^/    also: /'
+	notes "$r" | sed 's/^/    note: /'
+	/usr/local/sbin/eight-boot-health status 2> /dev/null | sed -n '2,$p' | grep -v '^  U-Boot:\|^  next boot:'
+	exit 0
+	;;
+stock)
+	need_installed 2
+	REBOOT=
+	[ "${2:-}" = --reboot ] && REBOOT=1
+	readvars || { say "cannot read the U-Boot environment: nothing written"; exit 1; }
+	showvars "  now:   "
+	say "writing current_slot=$EIGHT_STOCK_SLOT"
+	setvar current_slot "$EIGHT_STOCK_SLOT" || exit 1
+	readvars
+	showvars "  after: "
+	e8_record to-stock "current_slot=$EIGHT_STOCK_SLOT${REBOOT:+ reboot}"
+	if [ -n "$REBOOT" ]; then
+		say "rebooting into the stock OS"
+		e8_reboot_now eight-slot
+	fi
+	say "the NEXT boot is the stock OS. This system keeps running until then (reboot when ready)."
+	exit 0
+	;;
+debian)
+	need_installed 2
+	FORCE=
+	[ "${2:-}" = --force ] && FORCE=1
+	readvars || { say "cannot read the U-Boot environment: nothing written"; exit 1; }
+	showvars "  now:   "
+	r=$(check_boot_b)
+	p=$(problems "$r" | head -n 1)
+	if [ -n "$p" ]; then
+		if [ -z "$FORCE" ]; then
+			say "REFUSED: $p. U-Boot would have nothing to boot in slot $EIGHT_SLOT (it would count"
+			say "  the retries down and return to the stock OS). --force writes anyway."
+			exit 1
+		fi
+		say "WARNING: $p (--force)"
+	fi
+	notes "$r" | while read -r n; do say "WARNING: $n"; done
+	say "writing $EIGHT_VAR_RETRY=$EIGHT_RETRIES, $EIGHT_VAR_SUCCESS=$EIGHT_SUCCESS_NO, then current_slot=$EIGHT_SLOT"
+	setvar "$EIGHT_VAR_RETRY" "$EIGHT_RETRIES" || exit 1
+	setvar "$EIGHT_VAR_SUCCESS" "$EIGHT_SUCCESS_NO" || exit 1
+	setvar current_slot "$EIGHT_SLOT" || exit 1
+	readvars
+	showvars "  after: "
+	e8_record to-debian "current_slot=$EIGHT_SLOT $EIGHT_VAR_RETRY=$EIGHT_RETRIES $EIGHT_VAR_SUCCESS=$EIGHT_SUCCESS_NO"
+	say "the NEXT boot is Debian (slot $EIGHT_SLOT), as a trial: $EIGHT_RETRIES boots that do not prove healthy and U-Boot returns to the stock OS."
+	exit 0
+	;;
+*)
+	sed -n '2,/^# In the RAM test system/p' "$0" | sed 's/^# \{0,1\}//'
+	exit 2
+	;;
+esac

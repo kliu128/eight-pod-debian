@@ -64,8 +64,12 @@ if [ "${1:-}" = kexec ] || [ ! -x "$IN/kexec-static" ]; then
 	[ "${1:-}" = kexec ] && exit 0
 fi
 
+# install/ (the slot-b installer) goes into the full image when it exists
+INSTALL_MOUNT=()
+[ ! -d "$R/install" ] || INSTALL_MOUNT=(-v "$R/install:/install:ro")
 docker run --rm --privileged -e COMP="${COMP:-}" -e VARIANT="$VARIANT" -e WORK_TAG="$TAG" \
 	-v "$R/image:/image:ro" -v "$IN:/in:ro" -v "$OUT:/out" -v eightpod-cache:/cache \
+	${INSTALL_MOUNT[@]+"${INSTALL_MOUNT[@]}"} \
 	eightpod-builder /image/container/build-rootfs.sh
 
 if [ "${1:-}" = test ]; then

@@ -2,6 +2,15 @@
 # eight-hold            show the dead-man timer
 # eight-hold <minutes>  re-arm it: return to stock <minutes> from now
 # eight-hold off        disable it (net-health still returns to stock if the network dies)
+#
+# Installed system (/etc/eight-installed): there is no dead-man timer and nothing to hold;
+# the command changes nothing and says so.
+if [ -e /etc/eight-installed ]; then
+	echo "dead-man: none. This is the installed system: it does not go back to the stock OS on a timer,"
+	echo "  and eight-hold changes nothing. To keep the network checks from rebooting during"
+	echo "  maintenance: eight-boot-health maintenance <minutes>. State: eight-slot status"
+	exit 0
+fi
 F=/run/eight-deadman.deadline
 now=$(cut -d. -f1 /proc/uptime)
 case "${1:-}" in

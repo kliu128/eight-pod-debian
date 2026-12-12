@@ -13,7 +13,10 @@ die() { echo "eight-wifi-cal: $*" >&2; exit 1; }
 [ -s "$EEP" ] || die "no $EEP (run eight-stock-mount first)"
 [ "$(stat -c %s "$EEP")" = 1536 ] || die "$EEP is not 1536 bytes"
 [ "$(od -An -tx1 -N2 "$EEP" | tr -d ' ')" = 6376 ] || die "$EEP does not start with the chip id 0x7663"
-MAC=$(cat /sys/class/net/wlan0/address) || die "no wlan0"
+# (EIGHT_WIFI_MAC: tests, where there is no wlan0)
+MAC=${EIGHT_WIFI_MAC:-}
+[ -n "$MAC" ] || MAC=$(cat /sys/class/net/wlan0/address) || die "no wlan0"
+echo "$MAC" | grep -Eq '^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$' || die "'$MAC' is not a MAC address"
 fdtget "$DTB" "$N" compatible > /dev/null || die "no $N in $DTB"
 fdtput -t u "$DTB" "$N" '#address-cells' 1
 fdtput -t u "$DTB" "$N" '#size-cells' 0

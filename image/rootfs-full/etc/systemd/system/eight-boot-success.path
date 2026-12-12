@@ -1,5 +1,7 @@
 [Unit]
 Description=Eight Pod: wait for the network health heartbeat (/run/eight-net-ok)
+# installed system: eight-boot-health decides (every boot is a trial, the success flag stays clear)
+ConditionPathExists=!/etc/eight-installed
 
 [Path]
 PathExists=/run/eight-net-ok

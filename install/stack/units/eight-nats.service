@@ -1,0 +1,26 @@
+# Stock nats-server.service, with: the binary under /usr/local/bin, no wait for the network
+# (it only listens on 127.0.0.1), and restarts that never give up.
+[Unit]
+Description=NATS server for the pod software (JetStream on /persistent)
+After=eight-firewall.service
+Requires=eight-firewall.service
+PartOf=eight-stack.target
+RequiresMountsFor=/persistent
+AssertPathIsMountPoint=/persistent
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+PrivateTmp=true
+Environment=GOMAXPROCS=4
+ExecStartPre=/bin/mkdir -p /persistent/jetstream
+ExecStart=/usr/local/bin/nats-server --name eight -js -sd /persistent/jetstream -c /etc/nats.conf
+ExecReload=/bin/kill -s HUP $MAINPID
+# SIGUSR2 = lame duck mode; TimeoutStopSec is lame_duck_duration (2 min) plus a margin, as on stock
+ExecStop=/bin/kill -s SIGUSR2 $MAINPID
+TimeoutStopSec=150
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=eight-stack.target

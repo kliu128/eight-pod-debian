@@ -1,6 +1,7 @@
 [Unit]
 Description=Eight Pod: mark this boot good for U-Boot (network health heartbeat seen)
 ConditionPathExists=/run/eight-net-ok
+ConditionPathExists=!/etc/eight-installed
 
 [Service]
 Type=oneshot

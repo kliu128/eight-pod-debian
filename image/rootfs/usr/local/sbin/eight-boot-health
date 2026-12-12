@@ -1,0 +1,252 @@
+#!/bin/sh
+# eight-boot-health: the "this boot is good" side of the installed system's fallback.
+#
+#   eight-boot-health run                    (eight-boot-health.service) wait until this boot has
+#                                            proven itself, then give U-Boot its retries back
+#   eight-boot-health status                 this boot: network, health, maintenance, U-Boot variables
+#   eight-boot-health log [lines]            the persistent log of boot outcomes
+#   eight-boot-health maintenance <minutes>  no network reboots for <minutes> (at most
+#                                            EIGHT_MAINT_MAX_MIN); "off" ends it, no argument shows it
+#   eight-boot-health record <what> [text]   add a line to the log (used by the other scripts)
+#   eight-boot-health shutdown-stamp         (eight-shutdown-stamp.service) note that a shutdown began
+#
+# Installed system only (/etc/eight-installed). There boot_b_success stays 0 for good, so
+# U-Boot treats EVERY boot of slot b as a trial: it decrements retry_boot_b before it boots
+# the slot and boots the stock OS (slot a) once the counter is 0. "run" puts the counter
+# back to EIGHT_RETRIES, once per boot, when all of this holds:
+#   - the network has proven itself: eight-net-health saw it healthy for EIGHT_HEALTHY_HOLD_S
+#     in a row (/run/eight-net-proven)
+#   - multi-user.target is reached
+#   - every unit of EIGHT_HEALTH_UNITS that exists is active, and neither it nor anything it
+#     pulls in has failed
+# Until then the counter stays where U-Boot left it, so EIGHT_RETRIES boots in a row that
+# never get this far end in the stock OS. Nothing is written while current_slot is not the
+# Debian slot (a rehearsal started from the stock OS, or after "eight-slot stock").
+# Every write goes through /usr/local/sbin/eight-fw-setenv.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+LIB=/usr/local/lib/eight/policy.sh
+SETENV=/usr/local/sbin/eight-fw-setenv
+STATEFILE=/run/eight-boot-health.state
+
+say() { echo "eight-boot-health: $*"; }
+kmsg() { echo "eight-boot-health: $*" > /dev/kmsg 2> /dev/null; }
+
+if [ ! -r "$LIB" ]; then
+	say "$LIB is missing"
+	exit 1
+fi
+. "$LIB"
+e8_settings
+
+need_installed() {
+	e8_installed && return 0
+	say "this is not an installed system (no $E8_MARK): the RAM test system has a dead-man timer instead (eight-hold)"
+	exit "${1:-0}"
+}
+
+# What is still missing for this boot to count as good? Prints it; empty = nothing.
+missing() {
+	_mis=
+	[ -e "$E8_NETPROVEN" ] || _mis="$_mis network-not-proven"
+	timeout -k 2 10 systemctl is-active --quiet multi-user.target || _mis="$_mis multi-user.target-not-reached"
+	for _u in $EIGHT_HEALTH_UNITS; do
+		_ls=$(timeout -k 2 10 systemctl show -p LoadState --value "$_u" 2> /dev/null)
+		# a unit that this system does not have is not required
+		[ "$_ls" = loaded ] || continue
+		timeout -k 2 10 systemctl is-active --quiet "$_u" || _mis="$_mis $_u-not-active"
+		for _d in $(timeout -k 2 10 systemctl list-dependencies --plain --no-legend "$_u" 2> /dev/null); do
+			case "$_d" in *.service | *.target | *.socket | *.mount | *.path | *.timer) ;; *) continue ;; esac
+			timeout -k 2 10 systemctl is-failed --quiet "$_d" && _mis="$_mis $_d-failed"
+		done
+	done
+	echo "$_mis"
+}
+
+# Give U-Boot its retries back. 0 = done (or nothing to do), 1 = try again later.
+refill() {
+	_cur=$(e8_getenv current_slot)
+	if [ -z "$_cur" ]; then
+		say "cannot read current_slot (fw_printenv): the U-Boot environment is left alone"
+		REFILL="environment not readable, nothing written"
+		return 1
+	fi
+	if [ "$_cur" != "$EIGHT_SLOT" ]; then
+		REFILL="current_slot=$_cur is not the Debian slot ($EIGHT_SLOT): U-Boot environment left alone"
+		return 0
+	fi
+	_ok=$(e8_getenv "$EIGHT_VAR_SUCCESS")
+	_rt=$(e8_getenv "$EIGHT_VAR_RETRY")
+	REFILL=
+	if [ "$_ok" != "$EIGHT_SUCCESS_NO" ]; then
+		# every boot is a trial: the flag is never left set
+		"$SETENV" "$EIGHT_VAR_SUCCESS" "$EIGHT_SUCCESS_NO" || { REFILL="$SETENV $EIGHT_VAR_SUCCESS $EIGHT_SUCCESS_NO failed"; return 1; }
+		REFILL="$EIGHT_VAR_SUCCESS $_ok -> $EIGHT_SUCCESS_NO; "
+	fi
+	if [ "$_rt" != "$EIGHT_RETRIES" ]; then
+		"$SETENV" "$EIGHT_VAR_RETRY" "$EIGHT_RETRIES" || { REFILL="${REFILL}$SETENV $EIGHT_VAR_RETRY $EIGHT_RETRIES failed"; return 1; }
+		REFILL="${REFILL}$EIGHT_VAR_RETRY $_rt -> $EIGHT_RETRIES"
+	else
+		REFILL="${REFILL}$EIGHT_VAR_RETRY already $EIGHT_RETRIES"
+	fi
+	_rt2=$(e8_getenv "$EIGHT_VAR_RETRY")
+	_ok2=$(e8_getenv "$EIGHT_VAR_SUCCESS")
+	if [ "$_rt2" != "$EIGHT_RETRIES" ] || [ "$_ok2" != "$EIGHT_SUCCESS_NO" ]; then
+		REFILL="$REFILL; READ BACK $EIGHT_VAR_SUCCESS=$_ok2 $EIGHT_VAR_RETRY=$_rt2"
+		return 1
+	fi
+	return 0
+}
+
+cmd_run() {
+	need_installed 0
+	if [ -e "$E8_BOOTHEALTHY" ]; then
+		say "this boot already counts as good: $(cat "$E8_BOOTHEALTHY")"
+		exit 0
+	fi
+	mkdir -p "$E8_STATE"
+	# (the service is started again after a failed attempt: one "boot" line per boot)
+	[ -e /run/eight-boot-health.started ] || e8_record boot "slot=$(e8_getenv current_slot || echo '?') $EIGHT_VAR_SUCCESS=$(e8_getenv "$EIGHT_VAR_SUCCESS" || echo '?') $EIGHT_VAR_RETRY=$(e8_getenv "$EIGHT_VAR_RETRY" || echo '?')$([ -e "$E8_OUTAGE_PENDING" ] && echo ' continues-an-outage')"
+	: > /run/eight-boot-health.started
+	say "waiting for this boot to prove itself (network held ${EIGHT_HEALTHY_HOLD_S}s, multi-user.target, units: ${EIGHT_HEALTH_UNITS:-none})"
+	last=
+	tries=0
+	while :; do
+		mis=$(missing)
+		if [ -z "$mis" ]; then
+			if refill; then
+				now=$(e8_up)
+				echo "uptime ${now}s: $REFILL" > "$E8_BOOTHEALTHY"
+				rm -f "$STATEFILE"
+				rel=$(uname -r)
+				echo "$rel" > "$E8_STATE/good-kernel"
+				[ "$(cat "$E8_STATE/trial-kernel" 2> /dev/null)" = "$rel" ] && rm -f "$E8_STATE/trial-kernel"
+				e8_record healthy "$REFILL"
+				say "boot of $rel counts as good at uptime ${now}s: $REFILL"
+				kmsg "boot counts as good at uptime ${now}s: $REFILL"
+				exit 0
+			fi
+			tries=$((tries + 1))
+			say "healthy, but: $REFILL (attempt $tries)"
+			echo "healthy, but the retries could not be given back: $REFILL" > "$STATEFILE"
+			if [ "$tries" -ge 5 ]; then
+				e8_record healthy-not-written "$REFILL"
+				say "giving up: the retry counter stays where U-Boot left it"
+				exit 1
+			fi
+			sleep 55
+		elif [ "$mis" != "$last" ]; then
+			say "not yet good at uptime $(e8_up)s:$mis"
+			echo "waiting:$mis" > "$STATEFILE"
+			last=$mis
+		fi
+		sleep 5
+	done
+}
+
+cmd_status() {
+	now=$(e8_up)
+	if ! e8_installed; then
+		say "RAM test system (no $E8_MARK): a reset boots the stock OS; see eight-hold"
+		exit 0
+	fi
+	echo "installed system, uptime ${now}s, kernel $(uname -r)"
+	nk=$(e8_first "$E8_NETOK")
+	np=$(e8_first "$E8_NETPROVEN")
+	if [ -n "$nk" ]; then echo "  network: last healthy check $((now - nk))s ago"; else echo "  network: no healthy check in this boot"; fi
+	if [ -n "$np" ]; then echo "  network proven (held ${EIGHT_HEALTHY_HOLD_S}s) at uptime ${np}s"; else echo "  network NOT proven in this boot yet (reboot at uptime ${EIGHT_BOOT_NET_LIMIT_S}s unless it is)"; fi
+	[ -s "$E8_LADDER" ] && echo "  outage: $(cat "$E8_LADDER")"
+	if [ -e "$E8_BOOTHEALTHY" ]; then
+		echo "  this boot counts as GOOD: $(cat "$E8_BOOTHEALTHY")"
+	else
+		echo "  this boot does NOT count as good yet: $(cat "$STATEFILE" 2> /dev/null || echo "$(missing)")"
+	fi
+	m=$(e8_maint_until)
+	if [ "$m" -gt "$now" ]; then echo "  maintenance window: $((m - now))s left (no network reboots)"; else echo "  maintenance window: none"; fi
+	[ -e "$E8_OUTAGE_PENDING" ] && echo "  this boot continues an outage (the last reboot was an outage reboot)"
+	ls=$(e8_first "$E8_OUTAGE_STAMP")
+	[ -n "$ls" ] && echo "  last outage reboot: $(date -u -d "@$ls" +%Y-%m-%dT%H:%M:%SZ 2> /dev/null || echo "$ls") (at most one per ${EIGHT_OUTAGE_REBOOT_EVERY_S}s)"
+	[ -e "$E8_SHUTDOWN" ] && echo "  SHUTDOWN in progress since uptime $(cat "$E8_SHUTDOWN")s"
+	cs=$(e8_getenv current_slot)
+	if [ -n "$cs" ]; then
+		sa=$(e8_getenv "boot_${EIGHT_STOCK_SLOT}_success") ra=$(e8_getenv "retry_boot_${EIGHT_STOCK_SLOT}")
+		sb=$(e8_getenv "$EIGHT_VAR_SUCCESS") rb=$(e8_getenv "$EIGHT_VAR_RETRY") fr=$(e8_getenv force_recovery)
+		echo "  U-Boot: current_slot=$cs boot_${EIGHT_STOCK_SLOT}_success=$sa retry_boot_${EIGHT_STOCK_SLOT}=$ra $EIGHT_VAR_SUCCESS=$sb $EIGHT_VAR_RETRY=$rb force_recovery=${fr:-unset}"
+		if [ "$EIGHT_STOCK_SLOT" = a ]; then
+			echo "  next boot: $(e8_predict "$cs" "$sa" "$ra" "$sb" "$rb" "$fr")"
+		fi
+	else
+		echo "  U-Boot: environment not readable (fw_printenv)"
+	fi
+	if [ -s "$E8_LOG" ]; then
+		echo "  last boot outcomes ($E8_LOG):"
+		tail -n 6 "$E8_LOG" | sed 's/^/    /'
+	fi
+}
+
+cmd_maintenance() {
+	need_installed 0
+	now=$(e8_up)
+	case "${1:-}" in
+	'')
+		m=$(e8_maint_until)
+		if [ "$m" -gt "$now" ]; then say "maintenance window: $((m - now))s left"; else say "maintenance window: none"; fi
+		;;
+	off)
+		rm -f "$E8_MAINT"
+		say "maintenance window ended"
+		;;
+	*[!0-9]*)
+		echo "usage: eight-boot-health maintenance [<minutes>|off]" >&2
+		exit 2
+		;;
+	*)
+		min=$1
+		if [ "$min" -gt "$EIGHT_MAINT_MAX_MIN" ]; then
+			say "$min min is more than EIGHT_MAINT_MAX_MIN: using $EIGHT_MAINT_MAX_MIN"
+			min=$EIGHT_MAINT_MAX_MIN
+		fi
+		echo $((now + min * 60)) > "$E8_MAINT.tmp" && mv "$E8_MAINT.tmp" "$E8_MAINT"
+		e8_record maintenance "${min}min"
+		say "maintenance window: no network reboots for $min min (it ends by itself; a reboot ends it too)"
+		;;
+	esac
+}
+
+cmd_stamp() {
+	e8_installed || exit 0
+	# only a real shutdown counts, not "systemctl stop" of the unit
+	st=$(timeout -k 2 10 systemctl is-system-running 2> /dev/null)
+	if [ "$st" != stopping ]; then
+		say "not a shutdown (system state: ${st:-unknown}): no stamp"
+		exit 0
+	fi
+	if [ ! -e "$E8_SHUTDOWN" ]; then
+		e8_up > "$E8_SHUTDOWN"
+	fi
+	kmsg "shutdown began at uptime $(cat "$E8_SHUTDOWN")s; eight-wdt-guard gives it ${EIGHT_SHUTDOWN_HARD_S}s"
+}
+
+case "${1:-}" in
+run) cmd_run ;;
+status) cmd_status ;;
+log)
+	n=$(e8_num "${2:-}" 30)
+	if [ -s "$E8_LOG" ]; then tail -n "$n" "$E8_LOG"; else say "$E8_LOG: empty"; fi
+	;;
+maintenance)
+	shift
+	cmd_maintenance "$@"
+	;;
+record)
+	need_installed 0
+	shift
+	[ $# -ge 1 ] || { echo "usage: eight-boot-health record <what> [text]" >&2; exit 2; }
+	e8_record "$@"
+	;;
+shutdown-stamp) cmd_stamp ;;
+*)
+	sed -n '2,/^# Installed system only/p' "$0" | sed '$d; s/^# \{0,1\}//'
+	exit 2
+	;;
+esac

@@ -12,6 +12,15 @@
 #             started once the network health heartbeat /run/eight-net-ok exists)
 # Variable names and values: /etc/default/eight-boot. Every write goes through
 # /usr/local/sbin/eight-fw-setenv, which in the RAM image only logs.
+#
+# INSTALLED SYSTEM (/etc/eight-installed): the success flag stays clear for good, so EVERY
+# boot of the Debian slot is a trial; U-Boot counts the retry counter down on each boot and
+# eight-boot-health puts it back in a boot that proves healthy (network held, multi-user
+# reached, the pod services up). There the two commands write nothing to the environment:
+#   arm       only notes the new default kernel as "trial pending" (state file). The retries
+#             are not topped up: a system that has not proven healthy must not buy itself
+#             more boots.
+#   success   does nothing; eight-boot-health decides, and it notes the kernel as good.
 EIGHT_SLOT=b
 EIGHT_RETRIES=3
 EIGHT_SUCCESS_NO=0
@@ -22,6 +31,8 @@ EIGHT_SUCCESS_YES=1
 STATE=/var/lib/eight-boot
 SETENV=/usr/local/sbin/eight-fw-setenv
 LOG=/run/eight-fw-setenv.log
+INSTALLED=
+[ -e /etc/eight-installed ] && INSTALLED=1
 
 say() { echo "eight-boot-trial: $*"; }
 setenv() {
@@ -33,6 +44,11 @@ arm)
 	rel=${2:-}
 	[ -n "$rel" ] || { echo "usage: eight-boot-trial arm <kernel release>" >&2; exit 2; }
 	mkdir -p "$STATE"
+	if [ -n "$INSTALLED" ]; then
+		echo "$rel" > "$STATE/trial-kernel"
+		say "new default kernel $rel noted as trial pending. Installed system: every boot is a trial already ($EIGHT_VAR_SUCCESS stays $EIGHT_SUCCESS_NO), nothing written to the U-Boot environment"
+		exit 0
+	fi
 	rc=0
 	setenv "$EIGHT_VAR_SUCCESS" "$EIGHT_SUCCESS_NO" || rc=1
 	setenv "$EIGHT_VAR_RETRY" "$EIGHT_RETRIES" || rc=1
@@ -41,6 +57,10 @@ arm)
 	exit $rc
 	;;
 success)
+	if [ -n "$INSTALLED" ]; then
+		say "installed system: eight-boot-health marks a boot good (it refills $EIGHT_VAR_RETRY; $EIGHT_VAR_SUCCESS stays $EIGHT_SUCCESS_NO). Nothing written. See: eight-boot-health status"
+		exit 0
+	fi
 	if [ ! -e /run/eight-net-ok ]; then
 		say "no /run/eight-net-ok: the network is not known to be healthy, not marking this boot good"
 		exit 1
@@ -57,6 +77,7 @@ success)
 	;;
 show)
 	say "slot $EIGHT_SLOT: success variable $EIGHT_VAR_SUCCESS, retry variable $EIGHT_VAR_RETRY (retries $EIGHT_RETRIES)"
+	[ -n "$INSTALLED" ] && say "installed system: every boot is a trial; this boot: $(cat /run/eight-boot-healthy 2> /dev/null || echo 'not counted as good yet (eight-boot-health status)')"
 	say "default kernel: $(cat "$STATE/default-kernel" 2> /dev/null || echo '(not recorded)')"
 	say "trial pending for: $(cat "$STATE/trial-kernel" 2> /dev/null || echo '(none)')"
 	say "last kernel marked good: $(cat "$STATE/good-kernel" 2> /dev/null || echo '(none)')"

@@ -1,0 +1,293 @@
+#!/bin/sh
+# eight-wifi-rebind [--dry-run] [--from-ladder] [--reboot-if-lost <seconds>]
+#
+# Re-probe the MT7663 WiFi/Bluetooth card (SDIO host 11250000.mmc) without a reboot: what a
+# cold boot does for a driver or a card that has stopped answering. The steps are the board
+# steps of eight-handover (taking the card down) followed by those of eight-sdio-fixup
+# (bringing it up):
+#   1. WiFi: disconnect and take the interface down while the driver still runs (unbinding the
+#      host under an associated mt7663s deadlocks in its removal); Bluetooth: rfkill
+#   2. keep the bus from binding drivers by itself (/sys/bus/sdio/drivers_autoprobe = 0)
+#   3. detach the SDIO function drivers, then unbind the SDIO host from mtk-msdc
+#   4. bind the host again: its power sequence resets the chip and the card is detected, with
+#      no driver on its functions yet
+#   5. turn single-burst DMA off again (MSDC_PATCH_BIT1 bit 16 is back at the driver's default
+#      after a re-probe; with it the Bluetooth driver's first write takes the card down)
+#   6. bind the WiFi function, wait for the interface, bind the Bluetooth function; put
+#      drivers_autoprobe and rfkill back
+# Every step that can block in the kernel has a time limit. A step that stays blocked cannot
+# be undone from here; the script then stops (status 4) and only a reboot clears it.
+#
+#   --dry-run            change nothing: show what is there and what would be done
+#   --from-ladder        called by eight-net-health during an outage: run in the foreground,
+#                        do not wait for the network afterwards
+#   --reboot-if-lost N   by hand only: reboot if the network is not healthy N seconds after the
+#                        card is back (a rehearsal started from the stock OS lands there again)
+# By hand the script detaches itself from the SSH session (which goes over this very card),
+# writes /var/log/eight-wifi-rebind.log, and when the network is healthy again afterwards it
+# records that the procedure works on this hardware (/var/lib/eight-boot/rebind-proven):
+# with EIGHT_OUTAGE_REBIND=auto that is what lets eight-net-health use it by itself.
+#
+# Exit status: 0 the card is back with a WiFi interface; 1 a step failed; 3 not this board,
+# or nothing to do; 4 blocked in the kernel (reboot needed).
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+WMMC=${WIFI_MMC_DEV:-11250000.mmc}
+DEV=/sys/bus/platform/devices/$WMMC
+HOSTDRV=${EIGHT_REBIND_HOSTDRV:-/sys/bus/platform/drivers/mtk-msdc}
+AUTO=/sys/bus/sdio/drivers_autoprobe
+PROBE=/sys/bus/sdio/drivers_probe
+REG=$((0x11250000 + 0xb4))
+BIT=$((1 << 16))
+LOG=/var/log/eight-wifi-rebind.log
+PROVEN=/var/lib/eight-boot/rebind-proven
+
+DRY=
+LADDER=
+LOST=
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--dry-run) DRY=1 ;;
+	--from-ladder) LADDER=1 ;;
+	--reboot-if-lost)
+		LOST=${2:-}
+		case "$LOST" in '' | *[!0-9]*) echo "usage: --reboot-if-lost <seconds>" >&2; exit 2 ;; esac
+		shift
+		;;
+	*)
+		sed -n '2,/^# Exit status/p' "$0" | sed 's/^# \{0,1\}//'
+		exit 2
+		;;
+	esac
+	shift
+done
+
+say() {
+	echo "eight-wifi-rebind: $*"
+	echo "eight-wifi-rebind: $*" > /dev/kmsg 2> /dev/null
+}
+up() {
+	read -r _u _r < /proc/uptime
+	echo "${_u%%.*}"
+}
+bgw() { # $1 = seconds; run the rest in the background and wait at most that long (124 = still blocked)
+	_max=$1
+	shift
+	"$@" &
+	_p=$!
+	_i=0
+	while kill -0 "$_p" 2> /dev/null; do
+		_i=$((_i + 1))
+		[ $_i -le $((_max * 10)) ] || { say "still blocked after $_max s: $*"; return 124; }
+		sleep 0.1
+	done
+	wait "$_p"
+}
+wifi_ifaces() { # WiFi interfaces of this card
+	for n in /sys/class/net/*; do
+		[ -e "$n/phy80211" ] || continue
+		case "$(readlink -f "$n/device" 2> /dev/null)" in */"$WMMC"/*) basename "$n" ;; esac
+	done
+}
+functions() { # SDIO functions of this card, in order (1 = WiFi, 2 = Bluetooth)
+	for f in /sys/bus/sdio/devices/*; do
+		[ -e "$f" ] || continue
+		case "$(readlink -f "$f")" in */"$WMMC"/*) basename "$f" ;; esac
+	done | sort
+}
+drv_of() { # $1 = SDIO function: its driver, or "-"
+	if [ -L "/sys/bus/sdio/devices/$1/driver" ]; then basename "$(readlink -f "/sys/bus/sdio/devices/$1/driver")"; else echo -; fi
+}
+show() {
+	say "host $WMMC: $([ -e "$HOSTDRV/$WMMC" ] && echo "bound to $(basename "$HOSTDRV")" || echo 'NOT bound'); drivers_autoprobe=$(cat "$AUTO" 2> /dev/null)"
+	for f in $(functions); do say "  function $f: driver $(drv_of "$f")"; done
+	for w in $(wifi_ifaces); do
+		say "  interface $w: $(cat "/sys/class/net/$w/operstate" 2> /dev/null), $(timeout 3 iw dev "$w" link 2> /dev/null | head -n 1)"
+	done
+	say "  bluetooth: $(ls /sys/class/bluetooth 2> /dev/null | tr '\n' ' ')"
+}
+
+if [ ! -e "$DEV" ]; then
+	say "no SDIO host $WMMC on this machine: nothing to do"
+	exit 3
+fi
+if [ ! -e "$HOSTDRV/$WMMC" ] && [ -z "$(functions)" ]; then
+	say "host $WMMC is not bound to $(basename "$HOSTDRV") and has no card: binding it is all there is to do"
+fi
+if [ -n "$DRY" ]; then
+	show
+	say "dry run: would disconnect and take down [$(wifi_ifaces | tr '\n' ' ')], rfkill Bluetooth, set drivers_autoprobe=0,"
+	say "  detach [$(functions | tr '\n' ' ')], unbind and bind $WMMC, clear bit 16 of $(printf '0x%08x' "$REG"), bind the functions again"
+	exit 0
+fi
+
+# By hand: survive the SSH session going down with the card.
+if [ -z "$LADDER" ] && [ -z "${INVOCATION_ID:-}" ] && [ -z "${EIGHT_REBIND_FG:-}" ] && [ -d /run/systemd/system ]; then
+	if systemd-run --quiet --collect --unit=eight-wifi-rebind --setenv=EIGHT_REBIND_FG=1 \
+		/bin/sh -c "exec /usr/local/sbin/eight-wifi-rebind ${LOST:+--reboot-if-lost $LOST} > $LOG 2>&1"; then
+		echo "eight-wifi-rebind: running as eight-wifi-rebind.service; this session will drop; afterwards: cat $LOG"
+		exit 0
+	fi
+	echo "eight-wifi-rebind: could not detach, continuing in the foreground"
+fi
+trap '' HUP PIPE
+
+AUTO_WAS=$(cat "$AUTO" 2> /dev/null)
+BT_BLOCKED=
+restore() {
+	# never leave the bus with automatic binding off, or Bluetooth blocked
+	[ -n "$AUTO_WAS" ] && bgw 5 sh -c "echo '$AUTO_WAS' > '$AUTO'" 2> /dev/null
+	[ -n "$BT_BLOCKED" ] && bgw 5 rfkill unblock bluetooth 2> /dev/null
+}
+fail() { # $1 = exit status, rest = why
+	_st=$1
+	shift
+	say "FAILED: $*"
+	restore
+	show
+	exit "$_st"
+}
+blocked() {
+	echo w > /proc/sysrq-trigger 2> /dev/null
+	fail 4 "$* (blocked in the kernel: only a reboot clears this)"
+}
+
+say "start at uptime $(up)s"
+show
+
+# 1. WiFi down while its driver still runs, Bluetooth powered down
+for w in $(wifi_ifaces); do
+	if command -v nmcli > /dev/null 2>&1; then
+		bgw 10 nmcli -w 6 device disconnect "$w" > /dev/null 2>&1 || say "nmcli disconnect $w: status $?"
+	fi
+	if command -v iw > /dev/null 2>&1; then
+		bgw 10 iw dev "$w" disconnect > /dev/null 2>&1
+		_j=0
+		while [ $_j -lt 30 ] && timeout 2 iw dev "$w" link 2> /dev/null | grep -q '^Connected'; do
+			_j=$((_j + 1))
+			sleep 0.1
+		done
+	fi
+	bgw 10 ip link set "$w" down || blocked "$w could not be taken down"
+	say "$w disconnected and down"
+done
+if command -v rfkill > /dev/null 2>&1 && [ -n "$(ls /sys/class/bluetooth 2> /dev/null)" ]; then
+	if bgw 10 rfkill block bluetooth; then BT_BLOCKED=1; else say "WARNING: Bluetooth could not be powered down"; fi
+fi
+sleep 0.3
+
+# 2. no automatic binding while the card comes back
+if [ -w "$AUTO" ]; then
+	echo 0 > "$AUTO" || fail 1 "cannot write $AUTO"
+else
+	fail 1 "no $AUTO"
+fi
+
+# 3. functions, then the host
+for f in $(functions); do
+	d=$(drv_of "$f")
+	[ "$d" = - ] && continue
+	bgw 10 sh -c "echo '$f' > '/sys/bus/sdio/drivers/$d/unbind'" || blocked "SDIO function $f could not be detached from $d"
+	say "detached $f from $d"
+done
+if [ -e "$HOSTDRV/$WMMC" ]; then
+	bgw 15 sh -c "echo '$WMMC' > '$HOSTDRV/unbind'" || blocked "SDIO host $WMMC could not be unbound"
+	say "unbound $WMMC"
+fi
+sleep 1
+
+# 4. the host again: power sequence, card detection
+bgw 15 sh -c "echo '$WMMC' > '$HOSTDRV/bind'"
+rc=$?
+[ $rc = 124 ] && blocked "SDIO host $WMMC could not be bound"
+[ -e "$HOSTDRV/$WMMC" ] || fail 1 "SDIO host $WMMC did not bind (status $rc)"
+i=0
+while [ "$(functions | wc -l)" -lt 1 ]; do
+	i=$((i + 1))
+	[ $i -le 150 ] || fail 1 "no SDIO card on $WMMC 30 s after the host was bound"
+	sleep 0.2
+done
+sleep 0.5
+say "card is back: $(functions | tr '\n' ' ')"
+
+# 5. single-burst DMA off (as eight-sdio-fixup: keep the host clocked for the register access)
+echo on > "$DEV/power/control" 2> /dev/null
+sleep 0.2
+if v=$(/usr/local/sbin/mmio32 "$REG" 2>&1); then
+	if [ $((v & BIT)) -ne 0 ]; then
+		n=$(printf '0x%08x' $((v & ~BIT)))
+		r=$(/usr/local/sbin/mmio32 "$REG" "$n" 2>&1)
+		say "MSDC_PATCH_BIT1 $v -> $r (single burst off)"
+	else
+		say "MSDC_PATCH_BIT1 $v: single burst already off"
+	fi
+else
+	echo auto > "$DEV/power/control" 2> /dev/null
+	fail 1 "cannot read MSDC_PATCH_BIT1 ($v): the function drivers are NOT bound (binding them with single burst on takes the card down)"
+fi
+echo auto > "$DEV/power/control" 2> /dev/null
+
+# 6. WiFi first, then Bluetooth
+modprobe mt7663s 2> /dev/null || say "modprobe mt7663s failed"
+set -- $(functions)
+F1=${1:-}
+F2=${2:-}
+if [ -n "$F1" ] && [ "$(drv_of "$F1")" = - ]; then
+	bgw 30 sh -c "echo '$F1' > '$PROBE'"
+	[ $? = 124 ] && blocked "binding the WiFi function $F1"
+fi
+say "function ${F1:-?}: driver $(drv_of "$F1")"
+i=0
+while [ -z "$(wifi_ifaces)" ] && [ $i -lt 75 ]; do
+	i=$((i + 1))
+	sleep 0.2
+done
+# give the WiFi function time to start its firmware before the Bluetooth function is touched
+sleep 2
+if [ -e /run/eight-sdio-nobt ]; then
+	say "Bluetooth driver not bound (asked not to)"
+else
+	modprobe btmtksdio 2> /dev/null || say "modprobe btmtksdio failed"
+	if [ -n "$F2" ] && [ "$(drv_of "$F2")" = - ]; then
+		bgw 30 sh -c "echo '$F2' > '$PROBE'"
+		[ $? = 124 ] && blocked "binding the Bluetooth function $F2"
+	fi
+	say "function ${F2:-?}: driver $(drv_of "$F2")"
+fi
+restore
+show
+W=$(wifi_ifaces | head -n 1)
+[ -n "$W" ] || fail 1 "the card is back but there is no WiFi interface"
+say "done at uptime $(up)s: $W is back"
+[ -n "$LADDER" ] && exit 0
+
+# By hand: does the network come back? (eight-net-health writes /run/eight-net-ok)
+T0=$(up)
+WAIT=${LOST:-180}
+while :; do
+	now=$(up)
+	ok=
+	[ -r /run/eight-net-ok ] && read -r ok _r < /run/eight-net-ok
+	case "$ok" in '' | *[!0-9]*) ok=0 ;; esac
+	if [ "$ok" -gt "$T0" ]; then
+		say "network healthy again $((now - T0))s after the card came back"
+		if [ -e /etc/eight-installed ]; then
+			mkdir -p "$(dirname "$PROVEN")"
+			echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) kernel $(uname -r): network healthy $((now - T0))s after the re-probe" > "$PROVEN"
+			say "recorded in $PROVEN (eight-net-health may now use this step by itself)"
+		fi
+		exit 0
+	fi
+	if [ $((now - T0)) -ge "$WAIT" ]; then
+		say "the network is NOT healthy ${WAIT}s after the card came back"
+		if [ -n "$LOST" ]; then
+			say "--reboot-if-lost: rebooting"
+			sync
+			systemctl --no-block reboot 2> /dev/null || reboot
+			sleep 120
+			reboot -f
+		fi
+		exit 1
+	fi
+	sleep 5
+done

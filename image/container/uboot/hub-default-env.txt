@@ -1,0 +1,28 @@
+baudrate=921600
+boot_a_success=1
+boot_b_success=1
+boot_start=part number ${devtype} ${devnum} ${boot_partition} boot_part; if env exists boot_part; then sysboot ${devtype} ${devnum}:${boot_part} any ${scriptaddr} ${extlinux_conf}; else echo cannot find ${boot_partition} partition; fi
+bootcmd=run distro_bootcmd
+bootcmd_recovery=setenv boot_partition recovery; echo Booting on Recovery ...; run boot_start;
+bootcmd_slot=run find_slot; if env exists target_slot; then setenv boot_partition boot_${target_slot}; setenv bootargs "${bootargs} root=PARTLABEL=rootfs_${target_slot} rootwait"; echo Booting on boot_${target_slot} ...; run boot_start; else run bootcmd_recovery; fi
+bootdelay=2
+check_a_slot= if test "${boot_a_success}" -eq 0; then if test "${retry_boot_a}" -eq 0; then echo Cannot boot on slot a; else setexpr retry_boot_a ${retry_boot_a} - 1; echo Retry boot count on slot a: ${retry_boot_a}; saveenv; setenv target_slot a; fi; else setenv target_slot a; fi;
+check_b_slot= if test "${boot_b_success}" -eq 0; then if test "${retry_boot_b}" -eq 0; then echo Cannot boot on slot b; else setexpr retry_boot_b ${retry_boot_b} - 1; echo Retry boot count on slot b: ${retry_boot_b}; saveenv; setenv target_slot b; fi; else setenv target_slot b; fi;
+current_slot=a
+devnum=0
+devtype=mmc
+distro_bootcmd=mmc dev ${devnum}; if test "${force_recovery}" -eq 1; then run bootcmd_recovery; else run bootcmd_slot; fi
+extlinux_conf=/extlinux/extlinux.conf
+fdt_addr_r=0x44000000
+fdtfile=mt8365-pumpkin.dtb
+fdtoverlay_addr_r=0x44c00000
+find_slot= if test "${current_slot}" = a; then run check_a_slot; if env exists target_slot; then else setenv current_slot b; saveenv; run check_b_slot; fi; else run check_b_slot; if env exists target_slot; then else setenv current_slot a; saveenv; run check_a_slot; fi; fi;
+force_recovery=0
+kernel_addr_r=0x45000000
+loadaddr=0x4c000000
+next_slot=a
+ramdisk_addr_r=0x46000000
+retry_boot_a=5
+retry_boot_b=5
+scriptaddr=0x40000000
+ustate=0

@@ -1,0 +1,22 @@
+# The stock unit, plus the dependencies of this system. The venv's interpreter is the stock
+# Python that eight-stack-copy put under /opt/eight-compat/python; libpython and the few
+# libraries Debian does not have come from /opt/eight-compat/lib.
+[Unit]
+Description=Free Sleep Streamer
+After=network.target eight-firewall.service eight-nats.service
+Requires=eight-firewall.service
+PartOf=eight-stack.target
+RequiresMountsFor=/persistent
+AssertPathIsMountPoint=/persistent
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/home/dac/venv/bin/python /home/dac/free-sleep/biometrics/stream/stream.py
+WorkingDirectory=/home/dac/free-sleep/biometrics/
+Restart=always
+RestartSec=5
+User=dac
+Environment=LD_LIBRARY_PATH=/opt/eight-compat/lib
+
+[Install]
+WantedBy=eight-stack.target

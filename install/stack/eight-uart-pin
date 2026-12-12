@@ -1,0 +1,94 @@
+#!/bin/sh
+# eight-uart-pin PROGRAM [ARG...]     start PROGRAM with the pod's serial ports at their stock names
+# eight-uart-pin --check              print which port the kernel gave which name; changes nothing
+#
+# frank opens the two MCU links by kernel name: /dev/ttyS1 for the "frozen" MCU (pumps and TECs)
+# and /dev/ttyS2 for the sensor MCU. Under the stock kernel those names are fixed. Debian's
+# 8250_mtk driver numbers its ports in the order they probe (it does not use the device tree's
+# serial aliases in 6.12), and that order changes from boot to boot.
+#
+# When the names are swapped, frank talks to the wrong MCU, finds firmware it does not expect and
+# writes the other MCU's image over it. Seen on a hub on 2026-12-12: the frozen MCU refused the
+# sensor image and stayed in its boot loader until a correctly numbered boot flashed it again.
+#
+# So PROGRAM gets its own mount namespace in which /dev/ttyS0, ttyS1 and ttyS2 are the ports at
+# the hardware addresses the stock OS has them at, whatever the kernel called them:
+#     ttyS0 = 11002000 (debug header)   ttyS1 = 11003000 (frozen MCU)   ttyS2 = 11004000 (sensor MCU)
+# The result is checked, and PROGRAM is not started when a name is not the port it must be.
+# The same steps run on every start, whether or not the kernel's numbering was already right.
+#
+# Exit status without PROGRAM: 0 --check done, 1 a port is missing or the check failed, 2 usage.
+
+MAP="0:11002000 1:11003000 2:11004000"
+D=/run/eight-uart-pin
+me=$(readlink -f "$0")
+
+say() { echo "eight-uart-pin: $*"; }
+err() { echo "eight-uart-pin: $*" >&2; }
+
+# hardware address -> "ttySN MAJOR:MINOR" of the port the kernel put there
+port_at() {
+	for _d in /sys/class/tty/ttyS*; do
+		[ -e "$_d/device" ] && [ -r "$_d/dev" ] || continue
+		case "$(basename "$(readlink -f "$_d/device")")" in
+		"$1".*) echo "${_d##*/} $(cat "$_d/dev")"; return 0 ;;
+		esac
+	done
+	return 1
+}
+
+# "MAJOR:MINOR" (decimal) -> the form stat prints for a device node (hex)
+hexdev() { printf '%x:%x' "${1%%:*}" "${1#*:}"; }
+
+case ${1:-} in
+'' | -h | --help)
+	sed -n '2,3p' "$0" | sed 's/^# //' >&2
+	exit 2
+	;;
+--check)
+	rc=0; same=yes
+	for m in $MAP; do
+		n=${m%%:*}; a=${m#*:}
+		if p=$(port_at "$a"); then
+			[ "${p%% *}" = "ttyS$n" ] || same=no
+			say "$a is ${p%% *} (device ${p#* }), wanted as ttyS$n"
+		else
+			err "no serial port at $a"; rc=1
+		fi
+	done
+	[ $rc -eq 0 ] && say "kernel numbering matches the stock names: $same"
+	exit $rc
+	;;
+--inside)
+	shift
+	mkdir -p "$D" && mount -t tmpfs -o mode=0700,size=64k,nosuid,noexec tmpfs "$D" || { err "cannot set up $D"; exit 1; }
+	how=
+	for m in $MAP; do
+		n=${m%%:*}; a=${m#*:}
+		p=$(port_at "$a") || { err "no serial port at $a: not starting $1"; exit 1; }
+		dev=${p#* }
+		[ -e "/dev/ttyS$n" ] || { err "/dev/ttyS$n does not exist: not starting $1"; exit 1; }
+		mknod -m 660 "$D/ttyS$n" c "${dev%%:*}" "${dev#*:}" || { err "mknod for $a failed: not starting $1"; exit 1; }
+		chgrp dialout "$D/ttyS$n" 2> /dev/null
+		mount --bind "$D/ttyS$n" "/dev/ttyS$n" || { err "cannot put $a at /dev/ttyS$n: not starting $1"; exit 1; }
+		how="$how ttyS$n=$a(${p%% *})"
+	done
+	# check what PROGRAM will see, against sysfs read again
+	for m in $MAP; do
+		n=${m%%:*}; a=${m#*:}
+		p=$(port_at "$a") || { err "no serial port at $a any more: not starting $1"; exit 1; }
+		want=$(hexdev "${p#* }")
+		have=$(stat -c '%t:%T' "/dev/ttyS$n" 2> /dev/null)
+		[ "$have" = "$want" ] || { err "/dev/ttyS$n is device $have, the port at $a is $want: not starting $1"; exit 1; }
+	done
+	say "ports pinned for $1:$how (kernel name in brackets)"
+	exec "$@"
+	;;
+-*)
+	err "unknown option $1"
+	exit 2
+	;;
+esac
+
+command -v unshare > /dev/null 2>&1 || { err "unshare not found: not starting $1"; exit 1; }
+exec unshare --mount --propagation slave "$me" --inside "$@"

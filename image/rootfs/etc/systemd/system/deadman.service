@@ -1,6 +1,8 @@
 [Unit]
 Description=Eight Pod: dead-man timer (returns to the stock OS unless held with eight-hold)
 DefaultDependencies=no
+# the installed system has no dead-man timer: a reset there boots Debian again
+ConditionPathExists=!/etc/eight-installed
 After=eight-stage.service
 Conflicts=shutdown.target
 Before=shutdown.target

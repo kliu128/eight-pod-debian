@@ -1,0 +1,375 @@
+#!/bin/sh
+# eight-stack-copy SRC_ROOT DST_ROOT     put the pod software on a Debian root
+# eight-stack-copy --check DST_ROOT      verify a root that was prepared this way
+#                                        (--check / on the installed system itself)
+#
+# SRC_ROOT is the stock (vendor) root file system, mounted read-only; DST_ROOT is the new
+# Debian root, mounted read-write. Run as root on the hub (eight-install does). Needs no
+# network, never writes to SRC_ROOT, and can be run again over the same DST_ROOT.
+#
+# The vendor programs then run from DST_ROOT on Debian's own libraries, not from a mount of
+# the stock root:
+#
+#   nats-server        static binary                      -> /usr/local/bin, /etc/nats.conf
+#   Eight.Capybara     .NET single-file program           -> /opt/eight (bin, config, firmware, lib)
+#   frankenfirmware    C++ program                        -> /opt/eight/bin
+#   free-sleep         its tree, its Node (volta), its    -> /home/dac (free-sleep, .volta, venv)
+#                      Python venv
+#   stock Python       the venv was built for it; Debian  -> /opt/eight-compat/python
+#                      ships a newer one
+#   a few libraries    only those Debian does not have    -> /opt/eight-compat/lib
+#                      (libnats, libpython, ICU as Capybara was built with, ...): found by
+#                      asking the dynamic loader what is missing
+#
+# The loader path the stock programs were linked with (/lib64/ld-linux-aarch64.so.1) becomes
+# a link to Debian's loader. The units, the packet filter and the mount units come from the
+# directory this script is in; the firewall rules, the /etc/hosts block of the vendor cloud,
+# free-sleep's allowed origin, its sudo rules and the sensor udev rule are taken from SRC_ROOT.
+# User dac is created with the stock ids, so files on /persistent keep their owner.
+# A D-Bus rule refuses the vendor programs' requests to reboot the hub (see
+# dbus-eight-vendor-power.conf); their units also run without CAP_SYS_BOOT.
+#
+# Left behind on purpose: the vendor's telemetry and update programs (vector,
+# jetstream-uploader, swupdate, defibrillator, oops-watchdog, persistent-manager and their
+# scripts), free-sleep's updater unit, its previous version and its download caches.
+# Nothing under SRC_ROOT/persistent, no network profiles, no keys: those are not this script's.
+#
+# eight-stack.target is installed but not enabled: the caller does that.
+set -u
+COMPAT=/opt/eight-compat
+LOADER=/lib/ld-linux-aarch64.so.1
+say() { echo "eight-stack-copy: $*"; }
+die() { echo "eight-stack-copy: ERROR: $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- shared by copy and check
+in_dst() { chroot "$DST" /usr/bin/env PATH=/usr/sbin:/usr/bin:/sbin:/bin "$@"; }
+as_dac() { # the same, as user dac (the ids are those in DST's passwd)
+	chroot --userspec="$(awk -F: '$1 == "dac" { print $3 ":" $4 }' "$DST/etc/passwd")" "$DST" /usr/bin/env HOME=/home/dac "$@"
+}
+
+pyver() { # X.Y of the Python the venv under $1 was made with
+	sed -n 's/^version *= *\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' "$1/home/dac/venv/pyvenv.cfg" 2> /dev/null | head -n 1
+}
+
+trace() { # what the dynamic loader would load for $1 (a path inside DST), as ldd prints it
+	in_dst LD_TRACE_LOADED_OBJECTS=1 LD_LIBRARY_PATH="$COMPAT/lib" "$LOADER" "$1" 2> /dev/null
+}
+
+elf_files() { # paths below DST of every dynamic program and module the stack loads
+	(
+		cd "$DST" || exit 1
+		for f in opt/eight/bin/Eight.Capybara opt/eight/bin/frankenfirmware home/dac/.volta/bin/volta-shim; do
+			[ -f "$f" ] && echo "$f"
+		done
+		find home/dac/.volta/tools/image/node -path '*/bin/node' -type f 2> /dev/null
+		find "${COMPAT#/}" home/dac/venv -type f \( -name '*.so' -o -name '*.so.*' -o -name 'python3.*' \) ! -path '*/config-3*' 2> /dev/null
+		find home/dac/free-sleep/server/node_modules -type f -name '*.node' ! -path '*musl*' 2> /dev/null
+		find home/dac/free-sleep/server/node_modules/@prisma/engines -maxdepth 1 -type f -name '*linux-arm64*' ! -name '*.node' 2> /dev/null
+	)
+}
+
+elf_missing() { # sonames the loader cannot find for any of them
+	elf_files | while read -r f; do
+		trace "/$f" | awk '/=> not found/ { print $1 }'
+	done | sort -u
+}
+
+has_lib() { # is soname $1 on DST (Debian's own or a compat copy)?
+	for d in "$COMPAT/lib" /usr/lib/aarch64-linux-gnu /usr/lib /usr/local/lib; do
+		[ -e "$DST$d/$1" ] && return 0
+	done
+	return 1
+}
+
+# ---------------------------------------------------------------- check
+check() {
+	bad=0
+	ok() { echo "  ok    $*"; }
+	fail() { echo "  FAIL  $*"; bad=$((bad + 1)); }
+	warn() { echo "  warn  $*"; }
+	want() { if [ -e "$DST$1" ]; then ok "$1"; else fail "$1 is missing"; fi; }
+	[ -d "$DST/etc/systemd/system" ] || die "$DST is not a root file system"
+	say "checking $DST"
+
+	ids=$(awk -F: '$1 == "dac" { print $3 ":" $4 }' "$DST/etc/passwd")
+	if [ -n "$ids" ]; then ok "user dac ($ids)"; else fail "no user dac"; fi
+	own=$(stat -c %u:%g "$DST/home/dac/free-sleep" 2> /dev/null)
+	if [ -n "$ids" ] && [ "$own" = "$ids" ]; then ok "/home/dac/free-sleep belongs to dac"; else fail "/home/dac/free-sleep is owned by ${own:-nobody}, not dac ($ids)"; fi
+
+	for p in /opt/eight/bin/Eight.Capybara /opt/eight/bin/frankenfirmware /opt/eight/bin/reset-capybara-cache.sh \
+		/opt/eight/config/default.json /opt/eight/config/machine.json /opt/eight/lib/subsystem_updates \
+		/usr/local/bin/nats-server /etc/nats.conf /usr/local/sbin/eight-firewall /usr/local/sbin/eight-uart-pin /usr/local/sbin/eight-stack-copy \
+		/home/dac/free-sleep/server/dist/server.js /home/dac/free-sleep/server/node_modules /home/dac/free-sleep/server/package.json \
+		/home/dac/free-sleep/biometrics/stream/stream.py /home/dac/.volta/bin/volta-shim /home/dac/venv/pyvenv.cfg \
+		/etc/eight/firewall/iptables.rules /etc/eight/firewall/ip6tables.rules /etc/eight/firewall/blocked-hosts \
+		/etc/tmpfiles.d/eight-stack.conf /etc/dbus-1/system.d/eight-vendor-power.conf /deviceinfo /var/volatile /persistent; do
+		want "$p"
+	done
+	for u in eight-stack.target eight-firewall.service eight-nats.service eight-capybara.service eight-frank.service \
+		free-sleep.service free-sleep-stream.service deviceinfo.mount var-volatile.mount \
+		local-fs.target.wants/deviceinfo.mount local-fs.target.wants/var-volatile.mount frank.service; do
+		if [ -e "$DST/etc/systemd/system/$u" ] || [ -L "$DST/etc/systemd/system/$u" ]; then ok "unit $u"; else fail "unit $u is missing"; fi
+	done
+	if [ -L "$DST/etc/systemd/system/eight-stack.target.wants/free-sleep-stream.service" ]; then ok "free-sleep-stream starts with the stack"; else warn "free-sleep-stream is not started with the stack (not enabled on stock?)"; fi
+	if [ -L "$DST/etc/systemd/system/multi-user.target.wants/eight-stack.target" ]; then ok "eight-stack.target is enabled"; else warn "eight-stack.target is not enabled yet (the installer does that)"; fi
+	if grep -qs '^Environment=ALLOWED_ORIGIN=' "$DST/etc/systemd/system/free-sleep.service.d/origin.conf"; then ok "free-sleep allowed origin"; else warn "no free-sleep.service.d/origin.conf: free-sleep will not answer browsers on the hub's own URL"; fi
+
+	# the loader path of the stock programs, and every library they ask for
+	if [ -x "$DST$LOADER" ] && in_dst test -x /lib64/ld-linux-aarch64.so.1; then ok "/lib64/ld-linux-aarch64.so.1 -> Debian's loader"; else fail "/lib64/ld-linux-aarch64.so.1 does not lead to a loader"; fi
+	n=$(elf_files | wc -l | tr -d ' ')
+	miss=$(elf_missing | tr '\n' ' ')
+	seen=$(trace /opt/eight/bin/frankenfirmware | grep -c ' => /')
+	if [ "$seen" -lt 5 ]; then
+		fail "the dynamic loader does not answer for /opt/eight/bin/frankenfirmware: libraries cannot be checked"
+	elif [ "$n" -gt 20 ] && [ -z "$miss" ]; then
+		ok "$n programs and modules: every library found"
+	else
+		fail "$n programs and modules; libraries not found: ${miss:-(too few files)}"
+	fi
+	icu=$(sed -n 's/^Environment=CLR_ICU_VERSION_OVERRIDE=//p' "$DST/etc/systemd/system/eight-capybara.service.d/icu.conf" 2> /dev/null)
+	for so in ${icu:+libicuuc.so.$icu libicui18n.so.$icu libicudata.so.$icu} libi2c.so.0 libssl.so.3 libcrypto.so.3 libsystemd.so.0; do
+		if has_lib "$so"; then ok "$so (loaded by Capybara at run time)"; else fail "$so is missing (Capybara loads it at run time)"; fi
+	done
+	[ -n "$icu" ] || fail "no eight-capybara.service.d/icu.conf (which ICU Capybara loads)"
+
+	# do the interpreters start?
+	v=$(as_dac VOLTA_HOME=/home/dac/.volta PATH=/home/dac/.volta/bin:/usr/bin:/bin node --version 2>&1)
+	case $v in v[0-9]*) ok "free-sleep's node runs ($v)" ;; *) fail "free-sleep's node does not run: $v" ;; esac
+	v=$(as_dac LD_LIBRARY_PATH="$COMPAT/lib" /home/dac/venv/bin/python -c 'import sys, ssl, sqlite3, ctypes, numpy, scipy.signal, pandas, cbor2, nats; print("%d.%d, prefix %s" % (sys.version_info[0], sys.version_info[1], sys.base_prefix))' 2>&1 | tail -n 1)
+	case $v in [0-9].*) ok "the venv's Python runs and imports its compiled modules ($v)" ;; *) fail "the venv's Python: $v" ;; esac
+	v=$(in_dst /usr/local/bin/nats-server --version 2>&1)
+	case $v in nats-server*) ok "$v" ;; *) fail "nats-server does not run: $v" ;; esac
+
+	# the vendor cloud block and what the units call
+	for h in $(sed -e 's/#.*//' "$DST/etc/eight/firewall/blocked-hosts" 2> /dev/null); do
+		a=$(in_dst getent hosts "$h" 2> /dev/null | awk '{ print $1; exit }')
+		if [ "$a" = 0.0.0.0 ]; then ok "$h resolves to 0.0.0.0"; else fail "$h resolves to '${a:-nothing}', not 0.0.0.0"; fi
+	done
+	[ -s "$DST/etc/eight/firewall/blocked-hosts" ] || warn "no blocked host names: the stock /etc/hosts blocked none"
+	for c in iptables-restore ip6tables-restore iptables ip6tables bash; do
+		if in_dst sh -c "command -v $c" > /dev/null 2>&1; then ok "$c"; else fail "$c is not installed"; fi
+	done
+	if in_dst getent passwd _apt > /dev/null; then ok "user _apt (apt downloads pass the packet filter)"; else warn "no user _apt: apt downloads over port 80 will be rejected"; fi
+	if in_dst sh -c 'command -v sudo' > /dev/null 2>&1; then ok "sudo"; else warn "sudo is not installed: free-sleep cannot reboot the hub, switch biometrics or update itself"; fi
+	for u in eight-capybara.service eight-frank.service; do
+		if grep -qs '^CapabilityBoundingSet=~CAP_SYS_BOOT' "$DST/etc/systemd/system/$u"; then ok "$u runs without CAP_SYS_BOOT"; else fail "$u may call reboot(2)"; fi
+	done
+
+	if [ "$bad" -eq 0 ]; then say "check passed"; return 0; fi
+	say "check FAILED: $bad problem(s)"
+	return 1
+}
+
+if [ "${1:-}" = --check ]; then
+	[ $# -eq 2 ] || die "usage: eight-stack-copy --check DST_ROOT"
+	DST=${2%/}
+	[ -n "$DST" ] || DST=/. # the running system
+	[ "$(id -u)" = 0 ] || die "must run as root"
+	check
+	exit $?
+fi
+
+# ---------------------------------------------------------------- copy
+[ $# -eq 2 ] || die "usage: eight-stack-copy SRC_ROOT DST_ROOT | eight-stack-copy --check DST_ROOT"
+SRC=${1%/}
+DST=${2%/}
+HERE=$(cd "$(dirname "$0")" && pwd)
+[ "$(id -u)" = 0 ] || die "must run as root"
+[ -n "$SRC" ] && [ -n "$DST" ] || die "neither root may be /"
+[ -x "$SRC/opt/eight/bin/Eight.Capybara" ] && [ -f "$SRC/etc/passwd" ] || die "$SRC is not the stock root (no /opt/eight/bin/Eight.Capybara)"
+[ -f "$DST/etc/debian_version" ] && [ -d "$DST/etc/systemd/system" ] && [ -x "$DST$LOADER" ] || die "$DST is not a Debian arm64 root"
+[ "$(cd "$SRC" && pwd -P)" != "$(cd "$DST" && pwd -P)" ] || die "source and destination are the same"
+for f in units/eight-stack.target units/eight-firewall.service units/eight-nats.service units/eight-capybara.service units/eight-frank.service \
+	units/free-sleep.service units/free-sleep-stream.service units/deviceinfo.mount units/var-volatile.mount eight-firewall eight-uart-pin tmpfiles-eight-stack.conf \
+	dbus-eight-vendor-power.conf; do
+	[ -f "$HERE/$f" ] || die "$HERE/$f is missing"
+done
+PYV=$(pyver "$SRC")
+[ -n "$PYV" ] || die "cannot tell which Python $SRC/home/dac/venv was made with"
+PYLIB=
+for d in usr/lib64 usr/lib; do [ -f "$SRC/$d/python$PYV/os.py" ] && PYLIB=$d; done
+[ -n "$PYLIB" ] && [ -x "$SRC/usr/bin/python$PYV" ] || die "no Python $PYV in $SRC"
+ids=$(awk -F: '$1 == "dac" { print $3 ":" $4 }' "$SRC/etc/passwd")
+[ -n "$ids" ] || die "no user dac in $SRC/etc/passwd"
+DUID=${ids%:*}
+DGID=${ids#*:}
+
+# what goes where: "source below SRC|destination below DST"; directories end in /
+ITEMS="
+opt/eight/bin/Eight.Capybara|opt/eight/bin/Eight.Capybara
+opt/eight/bin/frankenfirmware|opt/eight/bin/frankenfirmware
+opt/eight/bin/reset-capybara-cache.sh|opt/eight/bin/reset-capybara-cache.sh
+opt/eight/config/|opt/eight/config/
+opt/eight/firmware/|opt/eight/firmware/
+opt/eight/lib/|opt/eight/lib/
+usr/bin/nats-server|usr/local/bin/nats-server
+etc/nats.conf|etc/nats.conf
+home/dac/free-sleep/|home/dac/free-sleep/
+home/dac/.volta/|home/dac/.volta/
+home/dac/venv/|home/dac/venv/
+usr/bin/python$PYV|${COMPAT#/}/python/bin/python$PYV
+"
+PYDST=${COMPAT#/}/python/$(basename "$PYLIB")
+OPTIONAL="
+home/dac/.profile|home/dac/.profile
+home/dac/.bashrc|home/dac/.bashrc
+usr/local/lib/nightstand/|usr/local/lib/nightstand/
+etc/udev/rules.d/99-eight-sensor.rules|etc/udev/rules.d/99-eight-sensor.rules
+"
+
+need=0
+have=0
+for it in $ITEMS; do
+	s=${it%%|*}; d=${it#*|}
+	[ -e "$SRC/${s%/}" ] || die "$SRC/${s%/} is missing"
+	need=$((need + $(du -sk "$SRC/${s%/}" | awk '{ print $1 }')))
+	[ -e "$DST/${d%/}" ] && have=$((have + $(du -sk "$DST/${d%/}" | awk '{ print $1 }')))
+done
+need=$((need + $(du -sk "$SRC/$PYLIB/python$PYV" | awk '{ print $1 }')))
+avail=$(df -Pk "$DST" | awk 'NR == 2 { print $4 }')
+say "to copy: $((need / 1024)) MB (already there: $((have / 1024)) MB); free on $DST: $((avail / 1024)) MB"
+[ $((avail + have)) -gt $((need + 150000)) ] || die "not enough room on $DST"
+
+# user dac, with the stock ids
+cur=$(awk -F: '$1 == "dac" { print $3 ":" $4 }' "$DST/etc/passwd")
+if [ -n "$cur" ]; then
+	[ "$cur" = "$ids" ] || die "$DST has a user dac with ids $cur, stock has $ids"
+else
+	other=$(awk -F: -v u="$DUID" '$3 == u { print $1 }' "$DST/etc/passwd")
+	[ -z "$other" ] || die "uid $DUID on $DST belongs to $other; dac needs it (files on /persistent are owned by it)"
+	g=$(awk -F: -v g="$DGID" '$3 == g { print $1 }' "$DST/etc/group")
+	if [ -z "$g" ]; then
+		in_dst groupadd -g "$DGID" dac || die "cannot create group dac"
+	elif [ "$g" != dac ]; then
+		die "gid $DGID on $DST belongs to group $g; dac needs it"
+	fi
+	in_dst useradd -u "$DUID" -g "$DGID" -d /home/dac -M -s /bin/sh dac || die "cannot create user dac"
+	say "created user dac ($ids)"
+fi
+mkdir -p "$DST/home/dac" && chown "$DUID:$DGID" "$DST/home/dac" && chmod 755 "$DST/home/dac" || die "cannot create /home/dac"
+
+copy() { # $1 = "source|destination"
+	s=${1%%|*}; d=${1#*|}
+	case $s in
+	*/)
+		mkdir -p "$DST/$d" && cp -a "$SRC/$s." "$DST/$d" || die "copying $s failed" ;;
+	*)
+		mkdir -p "$(dirname "$DST/$d")" && cp -a --remove-destination "$SRC/$s" "$DST/$d" || die "copying $s failed" ;;
+	esac
+	echo "  $(du -sm "$DST/${d%/}" | awk '{ printf "%5d MB", $1 }')  /${d%/}"
+}
+say "copying"
+for it in $ITEMS; do copy "$it"; done
+# the stock Python's library: without the stock system's own site-packages (rpm, dnf: the
+# venv does not use them) and without its test suite
+mkdir -p "$DST/$PYDST/python$PYV/site-packages" || die "cannot create /$PYDST"
+(cd "$SRC/$PYLIB" && tar -cf - --exclude="python$PYV/site-packages" --exclude="python$PYV/test" "python$PYV") | (cd "$DST/$PYDST" && tar -xpf -) || die "copying the Python library failed"
+echo "  $(du -sm "$DST/$PYDST/python$PYV" | awk '{ printf "%5d MB", $1 }')  /$PYDST/python$PYV"
+for it in $OPTIONAL; do
+	s=${it%%|*}
+	if [ -e "$SRC/${s%/}" ]; then copy "$it"; else say "not on the stock root, skipped: /${s%/}"; fi
+done
+
+# the venv's interpreter is the stock Python, now under $COMPAT
+ln -sfn "$COMPAT/python/bin/python$PYV" "$DST/home/dac/venv/bin/python3" || die "cannot re-point the venv"
+sed -i "s|^home *=.*|home = $COMPAT/python/bin|" "$DST/home/dac/venv/pyvenv.cfg" || die "cannot rewrite pyvenv.cfg"
+
+# the loader path the stock programs carry
+if [ ! -e "$DST/lib64" ] && [ ! -L "$DST/lib64" ]; then
+	mkdir -p "$DST/usr/lib64" && ln -s usr/lib64 "$DST/lib64" || die "cannot create /lib64"
+fi
+if ! in_dst test -e /lib64/ld-linux-aarch64.so.1; then
+	in_dst ln -s "$LOADER" /lib64/ld-linux-aarch64.so.1 || die "cannot create /lib64/ld-linux-aarch64.so.1"
+fi
+
+# libraries Debian does not have, from the stock root
+mkdir -p "$DST$COMPAT/lib" || die "cannot create $COMPAT/lib"
+stock_lib() { # copy soname $1 from the stock root (the file itself, or libX.so.N.M.P when the soname link is gone)
+	for d in lib64 usr/lib64 lib usr/lib; do
+		for c in "$SRC/$d/$1" "$SRC/$d/$1".[0-9]*; do
+			[ -f "$c" ] || continue
+			cp -L --remove-destination "$c" "$DST$COMPAT/lib/$1" && chmod 755 "$DST$COMPAT/lib/$1" || die "copying $1 failed"
+			echo "  from stock: $1"
+			return 0
+		done
+	done
+	return 1
+}
+say "libraries Debian does not have -> $COMPAT/lib"
+# Capybara loads these by name at run time, so the loader cannot report them. ICU: the
+# version it was built with, pinned, whatever Debian ships now or later.
+ICU=$(ls "$SRC"/usr/lib64/libicuuc.so.[0-9]* "$SRC"/usr/lib/libicuuc.so.[0-9]* 2> /dev/null | sed -n 's/.*libicuuc\.so\.\([0-9][0-9]*\)$/\1/p' | sort -n | tail -n 1)
+[ -n "$ICU" ] || die "no ICU library in $SRC (Capybara needs one)"
+for so in "libicuuc.so.$ICU" "libicui18n.so.$ICU" "libicudata.so.$ICU"; do stock_lib "$so" || die "$so is not in $SRC"; done
+for so in libi2c.so.0 libssl.so.3 libcrypto.so.3 libsystemd.so.0; do
+	has_lib "$so" || stock_lib "$so" || die "$so is neither on $DST nor in $SRC"
+done
+round=0
+while :; do
+	miss=$(elf_missing)
+	[ -n "$miss" ] || break
+	round=$((round + 1))
+	[ "$round" -le 8 ] || die "libraries still missing after 8 rounds: $(echo $miss)"
+	got=0
+	for so in $miss; do
+		if stock_lib "$so"; then got=1; else say "WARNING: $so is neither on $DST nor in $SRC"; fi
+	done
+	[ "$got" = 1 ] || break
+done
+
+# units, packet filter, mount points
+say "units and settings"
+E=$DST/etc/systemd/system
+mkdir -p "$E/local-fs.target.wants" "$E/eight-stack.target.wants" "$E/eight-capybara.service.d" "$E/free-sleep.service.d" \
+	"$DST/etc/eight/firewall" "$DST/etc/tmpfiles.d" "$DST/etc/dbus-1/system.d" "$DST/usr/local/sbin" "$DST/deviceinfo" "$DST/var/volatile" "$DST/persistent" || die "cannot create directories"
+for u in "$HERE"/units/*; do install -m 644 "$u" "$E/" || die "cannot install $(basename "$u")"; done
+ln -sfn ../deviceinfo.mount "$E/local-fs.target.wants/deviceinfo.mount"
+ln -sfn ../var-volatile.mount "$E/local-fs.target.wants/var-volatile.mount"
+# the names stock uses: Capybara restarts frank.service over D-Bus, people type the others
+ln -sfn eight-frank.service "$E/frank.service"
+ln -sfn eight-capybara.service "$E/capybara.service"
+ln -sfn eight-nats.service "$E/nats-server.service"
+# the vendor's remote-access service: Capybara may ask for it; masked, as on this hub's stock
+[ -e "$E/dac.service" ] || [ -L "$E/dac.service" ] || ln -s /dev/null "$E/dac.service"
+install -m 755 "$HERE/eight-firewall" "$DST/usr/local/sbin/eight-firewall" || die "cannot install eight-firewall"
+install -m 755 "$HERE/eight-uart-pin" "$DST/usr/local/sbin/eight-uart-pin" || die "cannot install eight-uart-pin"
+# this script too, so that "eight-stack-copy --check /" works on the installed system
+install -m 755 "$HERE/$(basename "$0")" "$DST/usr/local/sbin/eight-stack-copy" || die "cannot install eight-stack-copy"
+install -m 644 "$HERE/tmpfiles-eight-stack.conf" "$DST/etc/tmpfiles.d/eight-stack.conf" || die "cannot install the tmpfiles rules"
+install -m 644 "$HERE/dbus-eight-vendor-power.conf" "$DST/etc/dbus-1/system.d/eight-vendor-power.conf" || die "cannot install the D-Bus rule"
+printf '[Service]\nEnvironment=CLR_ICU_VERSION_OVERRIDE=%s\n' "$ICU" > "$E/eight-capybara.service.d/icu.conf"
+
+# free-sleep-stream follows its stock state; free-sleep answers browsers from the same origin
+if [ -L "$SRC/etc/systemd/system/multi-user.target.wants/free-sleep-stream.service" ]; then
+	ln -sfn ../free-sleep-stream.service "$E/eight-stack.target.wants/free-sleep-stream.service"
+else
+	say "free-sleep-stream is not enabled on stock: installed, but not started with the stack"
+fi
+ORIGIN=$(sed -n 's/^Environment=ALLOWED_ORIGIN=//p' "$SRC/etc/systemd/system/free-sleep.service" 2> /dev/null | tail -n 1)
+if [ -n "$ORIGIN" ]; then
+	printf '[Service]\nEnvironment=ALLOWED_ORIGIN=%s\n' "$ORIGIN" > "$E/free-sleep.service.d/origin.conf"
+else
+	say "WARNING: the stock free-sleep unit names no ALLOWED_ORIGIN"
+fi
+
+# stock's packet filter and its /etc/hosts block of the vendor cloud
+for f in iptables.rules ip6tables.rules; do
+	[ -s "$SRC/etc/iptables/$f" ] || die "$SRC/etc/iptables/$f is missing: no packet filter to carry over"
+	install -m 644 "$SRC/etc/iptables/$f" "$DST/etc/eight/firewall/$f" || die "cannot store $f"
+done
+awk '{ sub(/#.*/, "") } $1 == "0.0.0.0" { for (i = 2; i <= NF; i++) print $i }' "$SRC/etc/hosts" | sort -u > "$DST/etc/eight/firewall/blocked-hosts"
+say "vendor cloud block: $(wc -l < "$DST/etc/eight/firewall/blocked-hosts" | tr -d ' ') host name(s) from the stock /etc/hosts"
+for h in $(cat "$DST/etc/eight/firewall/blocked-hosts"); do
+	awk -v n="$h" '{ sub(/#.*/, "") } $1 == "0.0.0.0" { for (i = 2; i <= NF; i++) if ($i == n) f = 1 } END { exit !f }' "$DST/etc/hosts" && continue
+	grep -q '^# vendor cloud block (eight-firewall)' "$DST/etc/hosts" || printf '\n# vendor cloud block (eight-firewall), from the stock /etc/hosts\n' >> "$DST/etc/hosts"
+	echo "0.0.0.0 $h" >> "$DST/etc/hosts" || die "cannot write $DST/etc/hosts"
+done
+
+# free-sleep's sudo rules (reboot, biometrics on/off, its updater)
+if [ -f "$SRC/etc/sudoers.d/dac" ]; then
+	mkdir -p "$DST/etc/sudoers.d" && install -m 440 "$SRC/etc/sudoers.d/dac" "$DST/etc/sudoers.d/dac" || die "cannot install the sudo rules"
+fi
+
+sync
+say "on $DST now: $(du -sm "$DST/opt/eight" "$DST$COMPAT" "$DST/home/dac" "$DST/usr/local/bin/nats-server" 2> /dev/null | awk '{ t += $1; printf "%s %d MB, ", $2, $1 } END { printf "total %d MB", t }')"
+check

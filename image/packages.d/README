@@ -1,0 +1,9 @@
+Extra packages for the image, one file per purpose.
+
+  NAME.list       packages for the full variant (VARIANT=full, the image that gets installed)
+  NAME.all.list   packages for every variant, the lean RAM test image included
+
+One package name per line; "#" starts a comment. image/container/build-rootfs.sh installs
+them with apt on top of the cached base root file system, from the single suite the base was
+built from, so adding a package here does not rebuild the base. Downloads are cached in the
+docker volume (eightpod-cache:/apt-extra).

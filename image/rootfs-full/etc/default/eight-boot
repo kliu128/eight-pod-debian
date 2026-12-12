@@ -1,5 +1,7 @@
 # /etc/default/eight-boot - the one place for the boot-menu guard and the U-Boot
-# trial/fallback settings (eight-menu-guard, eight-boot-trial).
+# trial/fallback settings (eight-menu-guard, eight-boot-trial), and on the installed system
+# for the health and reboot policy (eight-boot-health, eight-net-health, eight-wdt-guard,
+# eight-slot; explained in /usr/local/lib/eight/policy.sh).
 
 # Module a kernel must have before it may be the default menu entry.
 EIGHT_REQUIRED_MODULE="mt7663s"
@@ -18,3 +20,52 @@ EIGHT_RETRIES="3"
 # Value of the success variable for a trial / for a boot that proved healthy.
 EIGHT_SUCCESS_NO="0"
 EIGHT_SUCCESS_YES="1"
+
+# ---------------------------------------------------------------------------------------
+# Installed system only (/etc/eight-installed). The RAM test system ignores all of this.
+# The values shown are the built-in defaults; uncomment to change. Times are seconds.
+#
+# There EIGHT_SUCCESS_NO is the permanent value of the success variable: every boot of the
+# Debian slot is a trial. U-Boot counts EIGHT_VAR_RETRY down before each boot and boots the
+# stock OS (slot a) when it is 0; eight-boot-health sets it back to EIGHT_RETRIES in a boot
+# that has proven itself. So: EIGHT_RETRIES boots in a row that never prove healthy, and
+# the hub is back on the stock OS by itself.
+# Two things the vendor U-Boot does by itself count as such boots too: it leaves its 16 s
+# watchdog running when it starts the kernel (a kernel that hangs before it feeds the
+# watchdog is reset, no power cycle needed), and when the Debian image does not load it
+# boots the last entry of slot b's menu instead: stock-fallback, the stock OS, with
+# current_slot still b ("eight-slot status" and device/slot-status.sh say so).
+
+# What "the network is healthy" means (eight-net-health): any of wifi route reach tailscale.
+#EIGHT_HEALTH_REQUIRE="wifi route reach tailscale"
+# The network counts as proven for this boot once it has been healthy this long in a row.
+#EIGHT_HEALTHY_HOLD_S="120"
+# Units that must be active, with nothing they pull in failed, before the boot counts as
+# good. Units that do not exist on the system are skipped.
+#EIGHT_HEALTH_UNITS="eight-stack.target eight-frank.service"
+
+# A boot whose network has not proven itself by this uptime is rebooted (and counted by
+# U-Boot). eight-wdt-guard resets the SoC 150 s later if that reboot did not happen.
+#EIGHT_BOOT_NET_LIMIT_S="600"
+
+# After the network had proven itself, an outage is handled in steps, counted from its start:
+#   restart wpa_supplicant + NetworkManager (tailscaled if only Tailscale is down)
+#EIGHT_OUTAGE_RESTART_S="180"
+#   re-probe the WiFi card (eight-wifi-rebind), once per boot.
+#   auto = only after that script has been run by hand successfully on this hardware
+#   (it then leaves /var/lib/eight-boot/rebind-proven); yes = always; no = never.
+#EIGHT_OUTAGE_REBIND_S="480"
+#EIGHT_OUTAGE_REBIND="auto"
+#   reboot. At most one such reboot per EIGHT_OUTAGE_REBOOT_EVERY_S; until the next one is
+#   allowed the system stays up and repeats the restart step every EIGHT_OUTAGE_REBOOT_S.
+#   The boot after an outage reboot continues the outage: it is not rebooted at
+#   EIGHT_BOOT_NET_LIMIT_S, only by the next allowed outage reboot. (U-Boot still counts
+#   each of these boots, so an outage of about EIGHT_RETRIES x EIGHT_OUTAGE_REBOOT_EVERY_S
+#   ends on the stock OS.)
+#EIGHT_OUTAGE_REBOOT_S="1800"
+#EIGHT_OUTAGE_REBOOT_EVERY_S="21600"
+
+# Longest maintenance window (eight-boot-health maintenance <minutes>): no network reboots.
+#EIGHT_MAINT_MAX_MIN="120"
+# A shutdown or reboot still running after this long is ended by a SoC reset.
+#EIGHT_SHUTDOWN_HARD_S="300"

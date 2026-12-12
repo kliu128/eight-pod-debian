@@ -18,6 +18,13 @@
 # Nothing here can strand the box: eight-wdt-guard resets the SoC if this script is still
 # running 120 s after it started, and every fallback below is a SoC reset.
 # EIGHT_RETURN_DRYRUN=1 stops before anything irreversible (it never resets).
+#
+# INSTALLED SYSTEM (/etc/eight-installed): the same command, but it is "eight-slot stock"
+# plus a clean reboot: U-Boot is pointed at the stock slot and the stock OS cold-boots. The
+# log is kept as <UTC time>-<reason>.log.gz in /persistent/eight-debian/return-logs (the
+# partition both systems share; /var/log/eight-return if that is not mounted), last 5 only.
+# Nothing calls this by itself there: a dead network reboots Debian, and U-Boot goes back to
+# the stock OS when boots keep failing (/usr/local/lib/eight/policy.sh).
 reason=$(printf '%s' "${1:-unknown}" | tr -cd 'A-Za-z0-9_.:-')
 detail=$(printf '%s' "${2:-}" | tr -cd 'A-Za-z0-9_.:,=/-')
 [ -n "$reason" ] || reason=unknown
@@ -132,6 +139,59 @@ summary() {
 		dmesg 2> /dev/null | grep -iE 'mt76|mt7663|mmc2|sdio|pwrseq|msdc|firmware|regulator.*fail|error|fail' | grep -viE 'audit|systemd' | tail -n 14 | cut -c1-110
 	} 2> /dev/null | gzip -9 | base64 -w0 | tr '+/' '-_' | tr -d '='
 }
+
+# ---------------------------------------------------------------- installed system
+# There "back to the stock OS" is a slot switch: keep the log on disk, point U-Boot at the
+# stock slot (eight-slot stock) and reboot. Nothing is kexec'd. If the U-Boot environment
+# cannot be written this system stays up: a reboot would only boot Debian again.
+if [ -e /etc/eight-installed ]; then
+	say "installed system: reason=$reason detail=$detail -> eight-slot stock, then reboot"
+	mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug 2> /dev/null
+	# /persistent is shared with the stock OS, so the log can be read from there afterwards
+	KEEPDIR=/var/log/eight-return
+	if mountpoint -q /persistent 2> /dev/null && [ -w /persistent ]; then KEEPDIR=/persistent/eight-debian/return-logs; fi
+	KEEP=5
+	: > "$W/log.txt"
+	collect 3000 > "$W/log.txt" 2>&1 &
+	cpid=$!
+	i=0
+	while kill -0 "$cpid" 2> /dev/null; do
+		i=$((i + 1))
+		if [ $i -gt 80 ]; then
+			say "log collection still running after 40 s, using what is there"
+			kill -KILL "$cpid" 2> /dev/null
+			break
+		fi
+		sleep 0.5
+	done
+	name="$(date -u +%Y%m%dT%H%M%SZ)-$reason.log.gz"
+	if mkdir -p "$KEEPDIR" && head -c 6000000 "$W/log.txt" | gzip -9 -c > "$KEEPDIR/$name"; then
+		say "log kept: $KEEPDIR/$name ($(stat -c %s "$KEEPDIR/$name") bytes)"
+		ls -1t "$KEEPDIR"/*.log.gz 2> /dev/null | tail -n +$((KEEP + 1)) | while read -r old; do rm -f "$old"; done
+	else
+		say "WARNING: could not keep the log in $KEEPDIR"
+	fi
+	if [ -n "$DRY" ]; then
+		say "dry run: would now run 'eight-slot stock' and reboot"
+		rm -f /run/eight-return.started
+		exit 0
+	fi
+	if /usr/local/sbin/eight-slot stock; then
+		# the reboot has its own limit (eight-wdt-guard: /run/eight-shutdown.started)
+		. /usr/local/lib/eight/policy.sh
+		e8_settings
+		e8_up > "$E8_SHUTDOWN"
+		rm -f /run/eight-return.started
+		say "rebooting into the stock OS"
+		# from here on this script must end when systemd stops it: with TERM still
+		# ignored the shutdown would wait 90 s for it
+		trap - TERM INT HUP
+		e8_reboot_now eight-return
+	fi
+	say "ERROR: U-Boot could not be pointed at the stock slot: NOT rebooting (that would boot Debian again)"
+	rm -f /run/eight-return.started
+	exit 1
+fi
 
 say "reason=$reason detail=$detail mode=$MODE"
 mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug 2> /dev/null

@@ -1,0 +1,16 @@
+# As in the stock fstab: Capybara writes capybara.run_info here on every start and frank
+# waits for it, so it must be empty after a boot.
+[Unit]
+Description=RAM file system for the pod software's run information
+DefaultDependencies=no
+Conflicts=umount.target
+Before=local-fs.target umount.target
+
+[Mount]
+What=tmpfs
+Where=/deviceinfo
+Type=tmpfs
+Options=rw,nosuid,nodev,size=2m
+
+[Install]
+WantedBy=local-fs.target

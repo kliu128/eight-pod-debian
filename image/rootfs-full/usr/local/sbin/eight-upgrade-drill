@@ -25,6 +25,11 @@
 #                  after "kexec -l" and reports the memory peak
 #   log [name]     show the log of the last run (upgrade, break-dkms, unbreak-dkms, kexec)
 #
+# On the installed system (/etc/eight-installed) "status" and "upgrade" check the real thing.
+# Arming a trial writes nothing to the U-Boot environment there (every boot is a trial
+# already, see eight-boot-trial), so the trial checks look at the noted kernel instead of
+# the eight-fw-setenv log. break-dkms, unbreak-dkms and kexec are rehearsals for the RAM image.
+#
 # Long steps never depend on the SSH session: they run as a transient systemd unit
 # (eight-drill-<name>.service; without systemd: setsid + nohup) writing to
 # /var/log/eight-drill/<name>.log, and the command only follows that log. If the link
@@ -48,6 +53,8 @@ EIGHT_SUCCESS_YES=1
 : "${EIGHT_VAR_SUCCESS:=boot_${EIGHT_SLOT}_success}"
 : "${EIGHT_VAR_RETRY:=retry_boot_${EIGHT_SLOT}}"
 MODULE=$EIGHT_REQUIRED_MODULE
+INSTALLED=
+[ -e /etc/eight-installed ] && INSTALLED=1
 
 usage() {
 	sed -n '2,/^# Long steps/p' "$0" | sed '$d; s/^# \{0,1\}//'
@@ -122,7 +129,19 @@ mem_avail() { awk '$1 == "MemAvailable:" { print int($2 / 1024) }' /proc/meminfo
 uptime_s() { cut -d. -f1 /proc/uptime; }
 rootfs_used() { df -m / 2> /dev/null | awk 'NR == 2 { print $3 " MB used, " $4 " MB free" }'; }
 fwlog_tail_is_arm() { # the last two eight-fw-setenv calls are "arm a trial"
+	# installed system: arming writes nothing, the kernel is only noted as trial pending
+	if [ -n "$INSTALLED" ]; then
+		[ -s "$STATE/trial-kernel" ]
+		return
+	fi
 	[ "$(tail -n 2 "$FWLOG" 2> /dev/null | tr '\n' ';')" = "$EIGHT_VAR_SUCCESS $EIGHT_SUCCESS_NO;$EIGHT_VAR_RETRY $EIGHT_RETRIES;" ]
+}
+arm_evidence() { # what shows that a trial is armed
+	if [ -n "$INSTALLED" ]; then
+		echo "noted in $STATE/trial-kernel: $(cat "$STATE/trial-kernel" 2> /dev/null); every boot of the installed system is a trial"
+	else
+		echo "last calls in $FWLOG: $(tail -n 2 "$FWLOG" | tr '\n' ';')"
+	fi
 }
 hidden_active() { [ -e "$HID/active" ]; }
 
@@ -398,7 +417,11 @@ show_menu() {
 	sed -e '/^[[:space:]]*$/d' -e 's/^/    /' "$CONF" 2> /dev/null
 }
 show_fwlog() {
-	hdr "$FWLOG (stub: what would have been written to the U-Boot environment)"
+	if [ -n "$INSTALLED" ]; then
+		hdr "$FWLOG (eight-fw-setenv calls of this boot; installed system: these are real writes)"
+	else
+		hdr "$FWLOG (stub: what would have been written to the U-Boot environment)"
+	fi
 	if [ -s "$FWLOG" ]; then sed 's/^/    /' "$FWLOG"; else echo "    (empty)"; fi
 }
 
@@ -493,7 +516,9 @@ cmd_upgrade() {
 	check "eight-menu-guard --check: default is the newest kernel with $MODULE" eight-menu-guard --check
 	if [ "$(cat "$STATE/default-kernel" 2> /dev/null)" = "$new" ]; then
 		if [ "$(cat "$STATE/trial-kernel" 2> /dev/null)" = "$new" ]; then
-			if grep -qx "$EIGHT_VAR_SUCCESS $EIGHT_SUCCESS_NO" "$FWLOG" 2> /dev/null && grep -qx "$EIGHT_VAR_RETRY $EIGHT_RETRIES" "$FWLOG" 2> /dev/null; then
+			if [ -n "$INSTALLED" ]; then
+				ok "trial pending for $new (installed system: every boot is a trial, nothing is written to the U-Boot environment for it)"
+			elif grep -qx "$EIGHT_VAR_SUCCESS $EIGHT_SUCCESS_NO" "$FWLOG" 2> /dev/null && grep -qx "$EIGHT_VAR_RETRY $EIGHT_RETRIES" "$FWLOG" 2> /dev/null; then
 				ok "trial boot armed for $new ($EIGHT_VAR_SUCCESS $EIGHT_SUCCESS_NO, $EIGHT_VAR_RETRY $EIGHT_RETRIES in $FWLOG)"
 			else
 				bad "trial boot for $new: the calls are not in $FWLOG"
@@ -530,7 +555,7 @@ cmd_break_dkms() {
 	fi
 	check_demoted "$(cat "$HID/target" 2> /dev/null)" break-dkms
 	if fwlog_tail_is_arm; then
-		ok "trial boot re-armed for $drel (last calls in $FWLOG: $(tail -n 2 "$FWLOG" | tr '\n' ';'))"
+		ok "trial boot re-armed for $drel ($(arm_evidence))"
 	else
 		bad "trial boot not re-armed for $drel"
 	fi
@@ -557,7 +582,7 @@ cmd_unbreak_dkms() {
 	if [ "$(menu_rel "$d")" = "$new" ]; then ok "menu: default entry $d = $new again"; else bad "menu: default entry $d = $(menu_rel "$d"), not $new"; fi
 	check "eight-menu-guard --check: default is the newest kernel with $MODULE" eight-menu-guard --check
 	if [ "$(cat "$STATE/default-kernel" 2> /dev/null)" = "$new" ] && fwlog_tail_is_arm; then
-		ok "trial boot armed for $new (last calls in $FWLOG: $(tail -n 2 "$FWLOG" | tr '\n' ';'))"
+		ok "trial boot armed for $new ($(arm_evidence))"
 	else
 		note "no new trial armed (the default did not change in this step)"
 	fi

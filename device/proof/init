@@ -1,0 +1,55 @@
+#!/bin/sh
+# /init of the proof-boot initramfs (see build-proof.sh).
+#
+# Purpose: the first boot of a Debian kernel straight from U-Boot on the hub, with nothing at
+# stake. It never mounts or writes storage, never touches the network and deliberately does NOT
+# load the watchdog driver. U-Boot leaves its 16 s watchdog running, so the expected end of this
+# boot is a hardware reset about 16 s after the kernel starts. What it records, in the reserved
+# RAM log regions (they survive the reset; fetch with device/ramfetch.sh):
+#   - that the kernel reached userspace on a cold boot, with its log and command line
+#   - a tick every second, so the last tick tells when the watchdog fired
+# If the watchdog has not fired after PROOF_WAIT seconds, it says so and resets the SoC itself.
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+PROOF_WAIT=100
+for a in $(cat /proc/cmdline); do case "$a" in eight.proof_wait=*) PROOF_WAIT=${a#*=} ;; esac; done
+
+snap() { # seq text...: write the current log into the RAM log regions
+	seq=$1; shift
+	{
+		echo "eight-proof seq=$seq uptime=$(cut -d' ' -f1 /proc/uptime) $*"
+		cat /log.head
+	} | gzip -1 > /log.gz
+	ramlog write /log.gz "$seq" > /dev/null 2>&1
+}
+
+# First record: only things that cannot hurt (no debugfs, no register reads), written at once.
+{
+	echo "cmdline: $(cat /proc/cmdline)"
+	echo "kernel: $(cat /proc/version)"
+	echo "model: $(tr -d '\0' < /proc/device-tree/model 2> /dev/null)"
+	echo "memtotal: $(sed -n 's/^MemTotal: *//p' /proc/meminfo)"
+	echo "initrd-start: $(od -An -tx1 /proc/device-tree/chosen/linux,initrd-start 2> /dev/null | tr -d ' \n')"
+	echo "initrd-end: $(od -An -tx1 /proc/device-tree/chosen/linux,initrd-end 2> /dev/null | tr -d ' \n')"
+	echo "wdt driver loaded: $([ -e /dev/watchdog ] && echo YES-unexpected || echo no)"
+	echo "##### iomem (top level)"; grep -v '^ ' /proc/iomem
+	echo "##### dmesg"; dmesg
+} > /log.head 2>&1
+snap 1 "userspace reached"
+
+i=0
+while [ "$i" -lt "$PROOF_WAIT" ]; do
+	sleep 1
+	i=$((i + 1))
+	snap $((i + 1)) "tick=$i watchdog has not fired yet"
+done
+
+# Still here: the watchdog was not running. Say so and reset without it.
+snap 9000 "NO-WATCHDOG-RESET after ${PROOF_WAIT}s: resetting by sysrq"
+echo 1 > /proc/sys/kernel/sysrq
+echo b > /proc/sysrq-trigger
+sleep 5
+# last resort: PID 1 exits, the kernel panics and panic=10 on the command line reboots
+exit 1

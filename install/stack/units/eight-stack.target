@@ -1,0 +1,12 @@
+# The pod software, running from files on this root (see eight-stack-copy):
+# NATS, Capybara, frankenfirmware and free-sleep. free-sleep-stream joins through
+# eight-stack.target.wants/ when it was enabled on the stock system.
+# Nothing here starts unless the packet filter and the vendor-cloud block are in place.
+[Unit]
+Description=Pod software stack (NATS, Capybara, frank, free-sleep)
+Requires=eight-firewall.service
+After=eight-firewall.service
+Wants=eight-nats.service eight-capybara.service eight-frank.service free-sleep.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,28 @@
+# The stock unit (written by free-sleep's installer), plus the dependencies of this system.
+# ALLOWED_ORIGIN, this hub's own URL, is not kept in the repository: eight-stack-copy takes
+# it from the stock unit and writes free-sleep.service.d/origin.conf.
+# free-sleep may reboot the hub (sudo /sbin/reboot; its "reboot daily" setting) as on stock.
+[Unit]
+Description=Free Sleep Server
+After=network.target eight-firewall.service
+Requires=eight-firewall.service
+PartOf=eight-stack.target
+RequiresMountsFor=/persistent /deviceinfo
+AssertPathIsMountPoint=/persistent
+StartLimitIntervalSec=0
+
+[Service]
+# A socket file left by a boot that ended in a reset would let frank try to connect before
+# free-sleep listens (frank waits for the file to appear); free-sleep makes a new one.
+ExecStartPre=-/bin/rm -f /persistent/deviceinfo/dac.sock
+ExecStart=/home/dac/.volta/bin/npm run start
+WorkingDirectory=/home/dac/free-sleep/server
+Restart=always
+RestartSec=5
+User=dac
+Environment=NODE_ENV=production
+Environment=VOLTA_HOME=/home/dac/.volta
+Environment=PATH=/home/dac/.volta/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
+
+[Install]
+WantedBy=eight-stack.target

@@ -2,6 +2,12 @@
 # eight-deadman: return to the stock OS when the deadline passes.
 # The deadline is an uptime (seconds since boot) in /run/eight-deadman.deadline,
 # or the word "off". eight-hold rewrites it. Default: DEADMAN_MIN minutes after boot.
+# The installed system (/etc/eight-installed) has no dead-man timer: deadman.service is
+# skipped there, and this script does nothing if it is started by hand.
+if [ -e /etc/eight-installed ]; then
+	echo "eight-deadman: installed system: there is no dead-man timer"
+	exit 0
+fi
 F=/run/eight-deadman.deadline
 DEADMAN_MIN=20
 [ -r /etc/eight-test.env ] && . /etc/eight-test.env

@@ -1,0 +1,553 @@
+#!/bin/sh
+# eight-boot-sync [--hook <who>] [--check] [--verify] [--force] [--purge-foreign]
+#
+# Make the U-Boot boot partition (boot_b, FAT, mounted on /boot/uboot) boot what the
+# Debian boot menu says.
+#
+# The vendor U-Boot runs "sysboot" on /extlinux/extlinux.conf of boot_b and loads the kernel
+# that file names to kernel_addr_r (0x45000000). Debian's kernel is an uncompressed 36 MiB
+# Image: loaded there it would run into the initrd at ramdisk_addr_r (0x46000000). So, like
+# the vendor OS, each kernel is packed into ONE file, a FIT image:
+#     kernel   gzip, unpacked by U-Boot at 0x64000000 (the vendor kernel's own address)
+#     ramdisk  Debian's initrd.img-<version>, as it is
+#     fdt      the board device tree of the menu entry, loaded at 0x44000000
+# with a sha256 of each part, which U-Boot checks before it starts anything.
+#
+# /boot stays an ordinary directory of the root file system: kernels, initrds and
+# /boot/extlinux/extlinux.conf (written by u-boot-update, default line owned by
+# eight-menu-guard) are the source. From that menu this script
+#   1. takes the default entry and up to EIGHT_FIT_KEEP - 1 more (first the kernel last
+#      marked good, then the newest), skipping entries whose files are missing
+#   2. builds the FIT of each entry that is not on boot_b yet (the file name carries a hash
+#      of kernel, initrd and device tree: debian-<version>-<hash>.itb)
+#   3. copies it to boot_b under a temporary name, reads it back, compares the sha256,
+#      renames it
+#   4. only then replaces /extlinux/extlinux.conf on boot_b (temporary file + rename in the
+#      same directory) by one with the same default and the same "append" lines
+#   5. only then deletes the FIT images no entry names any more
+# At every moment the extlinux.conf on boot_b is complete and names files that are
+# complete: U-Boot stays at its prompt for good (watchdog fed) when it cannot read it.
+# If anything fails before step 4, boot_b still boots what it booted before.
+#
+# What the vendor U-Boot needs from that file (its sysboot differs from upstream):
+#   - a label is "kernel /<file>" and "append <arguments>", nothing else. No fdt, fdtdir,
+#     devicetree or initrd line: with one of those it drops the FIT's ramdisk, or loads a
+#     separate initrd over the kernel. No prompt, timeout or menu line: no interactive menu.
+#   - append replaces the kernel arguments and holds at most 255 characters
+#   - when the default label cannot be loaded, the other labels are tried in file order.
+#     So the LAST label is "stock-fallback": the vendor kernel (stock-fitImage, a copy of
+#     boot_a's fitImage that eight-install made) with root=PARTLABEL=rootfs_a. A FIT image
+#     that fails its sha256 then ends in the vendor OS, not at the U-Boot prompt.
+#     This script keeps that file and that label; it never writes or removes the file.
+#   - the watchdog is running when the kernel starts (16 s): only an initrd whose first
+#     init-top script loads mtk_wdt is packed (scripts/init-top/00-eight-wdt)
+#   - a device tree with many reserved memory regions makes it reset inside bootm (seen on
+#     the hub with ten /reserved-memory nodes; with three it boots). A device tree with
+#     more than EIGHT_FIT_MAX_RESERVED regions (/reserved-memory nodes + /memreserve/
+#     entries) is not packed.
+# The FIT source below is, node for node, the one that booted Debian's kernel through the
+# vendor U-Boot on the hub (kernel-1, fdt-1, ramdisk-1; conf-1 with a hash-1 node; mkimage
+# without -E): do not reorder or "tidy" it without a boot test on the hardware.
+#
+# boot_b is mounted read-only (fstab); it is remounted read-write for the sync only.
+#
+#   --hook <who>      called from a package hook: say who, always exit 0
+#   --check           change nothing; exit 0 if boot_b matches the menu, 1 if not
+#   --verify          also re-read every FIT on boot_b and compare its sha256
+#   --force           run although /etc/eight-installed does not exist (eight-install)
+#   --purge-foreign   also delete files on boot_b that are neither this script's nor
+#                     stock-fitImage (the vendor's files of the old slot b), once the new
+#                     extlinux.conf is in place; only eight-install passes this
+# Runs from: /etc/kernel/postinst.d, postrm.d, header_postinst.d (after zz-u-boot-menu and
+# zzz-eight-menu-guard) and /etc/initramfs/post-update.d (a rebuilt initrd is a new FIT).
+# Not an installed system (the RAM image): nothing to do, exit 0.
+#
+# Settings (defaults below) can be overridden in /etc/default/eight-boot.
+# Exit status: 0 in sync, 1 failed (boot_b unchanged or still consistent), 2 usage.
+CONF=${EIGHT_EXTLINUX:-/boot/extlinux/extlinux.conf}
+UB=${EIGHT_UBOOT_DIR:-/boot/uboot}
+STATE=${EIGHT_BOOT_STATE:-/var/lib/eight-boot}
+WORK=${EIGHT_BOOT_SYNC_WORK:-/var/tmp/eight-boot-sync}
+PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+
+EIGHT_FIT_KEEP=2                    # FIT images kept on boot_b (default entry + fallbacks)
+EIGHT_FIT_KERNEL_LOAD=0x64000000    # where U-Boot unpacks the kernel (vendor FIT: same)
+EIGHT_FIT_FDT_LOAD=0x44000000       # fdt_addr_r of the vendor environment (vendor FIT: same)
+EIGHT_FIT_MAX_KERNEL=$((63 * 1048576))  # vendor U-Boot: CONFIG_SYS_BOOTM_LEN is 64 MiB
+EIGHT_FIT_FILE_ADDR=0x45000000      # kernel_addr_r: where U-Boot loads the FIT file itself
+EIGHT_FIT_MAX_APPEND=250            # the vendor U-Boot fails a label whose append exceeds 255
+EIGHT_FIT_REQUIRE_WDT=yes           # the initrd must take the watchdog over first thing
+EIGHT_FIT_MAX_RESERVED=3            # reserved memory regions in the device tree (secmon, optee, one more)
+EIGHT_STOCK_FIT=stock-fitImage      # copy of the vendor kernel (boot_a:/fitImage) on boot_b
+EIGHT_STOCK_LABEL=stock-fallback    # ... and its label, always the last one
+EIGHT_STOCK_APPEND="root=PARTLABEL=rootfs_a rootwait"
+EIGHT_FIT_RESERVE_KB=1024           # free space left on boot_b after a copy
+[ -r /etc/default/eight-boot ] && . /etc/default/eight-boot
+
+HOOK=
+CHECK=
+VERIFY=
+FORCE=${EIGHT_BOOT_SYNC_FORCE:-}
+PURGE=
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--hook) HOOK=${2:-hook}; shift ;;
+	--check) CHECK=1 ;;
+	--verify) VERIFY=1 ;;
+	--force) FORCE=1 ;;
+	--purge-foreign) PURGE=1 ;;
+	*) sed -n '2,/^# Exit status/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+	esac
+	shift
+done
+
+say() { echo "eight-boot-sync: $*"; }
+loud() { # stdin = message lines
+	echo
+	echo "########################################################################"
+	sed 's/^/# eight-boot-sync: /'
+	echo "########################################################################"
+	echo
+}
+TAB=$(printf '\t')
+REMOUNT_RO=
+MOUNTED_HERE=
+T=
+finish() {
+	_rc=$1
+	[ -z "$T" ] || rm -rf "$T"
+	if [ -n "$REMOUNT_RO" ]; then
+		sync -f "$UB" 2> /dev/null || sync
+		mount -o remount,ro "$UB" 2> /dev/null || say "WARNING: could not remount $UB read-only"
+		REMOUNT_RO=
+	fi
+	if [ -n "$MOUNTED_HERE" ]; then umount "$UB" 2> /dev/null || true; MOUNTED_HERE=; fi
+	[ -n "$HOOK" ] && exit 0
+	exit "$_rc"
+}
+fail() { # the sync did not happen (or not completely): say so loudly
+	loud << MSG
+BOOT PARTITION NOT UPDATED
+$*
+$UB still holds what it held before; U-Boot boots that.
+Fix the cause, then run:  eight-boot-sync
+MSG
+	finish 1
+}
+trap 'finish 1' HUP INT TERM
+
+# these hooks also run while eight-install prepares the target; it calls the sync itself
+[ -z "${EIGHT_BOOT_SYNC_SKIP:-}" ] || exit 0
+if [ ! -e /etc/eight-installed ] && [ -z "$FORCE" ]; then
+	[ -n "$HOOK" ] || say "not an installed system (no /etc/eight-installed): nothing to do"
+	exit 0
+fi
+[ -n "$HOOK" ] && say "called by $HOOK"
+[ "$(id -u)" = 0 ] || { echo "eight-boot-sync: must be root" >&2; exit 1; }
+for t in mkimage dtc fdtget gzip sha256sum flock unmkinitramfs; do
+	command -v "$t" > /dev/null || fail "$t is not installed"
+done
+[ -s "$CONF" ] || fail "no $CONF (run u-boot-update)"
+
+mkdir -p /run/lock
+exec 9> /run/lock/eight-boot-sync.lock
+flock -w 600 9 || fail "another eight-boot-sync holds /run/lock/eight-boot-sync.lock"
+
+T=$(mktemp -d /run/eight-boot-sync.XXXXXX) || fail "mktemp failed"
+fsize() { stat -c %s "$1" 2> /dev/null || echo 0; }
+mb() { echo $((($1 + 524288) / 1048576)); }
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+sha_direct() { # sha256 of what is really on the medium, not of the page cache
+	_h=$(dd if="$1" bs=1M iflag=direct 2> /dev/null | sha256sum | cut -d' ' -f1)
+	# (sha256 of nothing: O_DIRECT did not work on this file system)
+	[ "$_h" != e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ] || _h=$(sha "$1")
+	echo "$_h"
+}
+resolve() { # paths in the menu are as U-Boot would see them
+	if [ -e "$1" ]; then echo "$1"; elif [ -e "/boot$1" ]; then echo "/boot$1"; else echo "$1"; fi
+}
+
+# ---------------------------------------------------------------- 1. the Debian menu
+# one line per entry, in menu order: label TAB release TAB kernel TAB initrd TAB fdt TAB append
+DEFAULT=$(awk '$1 == "default" { print $2; exit }' "$CONF")
+[ -n "$DEFAULT" ] || fail "$CONF has no default entry"
+awk '
+	function flush() { if (label != "") print label "\t" linux "\t" initrd "\t" fdt "\t" append }
+	$1 == "label" { flush(); label = $2; linux = "-"; initrd = "-"; fdt = "-"; append = ""; next }
+	label != "" && ($1 == "linux" || $1 == "kernel") { linux = $2 }
+	label != "" && $1 == "initrd" { initrd = $2 }
+	label != "" && ($1 == "fdt" || $1 == "devicetree") { fdt = $2 }
+	label != "" && $1 == "append" { $1 = ""; sub(/^[ \t]+/, ""); append = $0 }
+	END { flush() }
+' "$CONF" > "$T/menu.raw"
+: > "$T/menu"
+while IFS="$TAB" read -r label linux initrd fdt append; do
+	k=$(resolve "$linux") i=$(resolve "$initrd") f=$(resolve "$fdt")
+	b=${k##*/}
+	rel=${b#*-}
+	why=
+	if [ "$linux" = - ] || [ ! -f "$k" ]; then
+		why="kernel file missing"
+	elif [ "$initrd" = - ] || [ ! -f "$i" ]; then
+		why="no initrd"
+	elif [ "$fdt" = - ] || [ ! -f "$f" ]; then
+		why="no device tree (U_BOOT_FDT in /etc/default/u-boot)"
+	elif [ -z "$append" ]; then
+		why="no append line"
+	elif [ "${#append}" -gt "$EIGHT_FIT_MAX_APPEND" ]; then
+		why="its append line has ${#append} characters: the vendor U-Boot fails a label above 255, the limit here is $EIGHT_FIT_MAX_APPEND (shorten U_BOOT_PARAMETERS in /etc/default/u-boot)"
+	fi
+	if [ -n "$why" ]; then
+		say "menu entry $label ($rel) cannot be booted by U-Boot: $why"
+		[ "$label" != "$DEFAULT" ] || fail "the default menu entry $label ($rel) is not usable: $why"
+		continue
+	fi
+	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$rel" "$k" "$i" "$f" "$append" >> "$T/menu"
+done < "$T/menu.raw"
+GOOD=$(cat "$STATE/good-kernel" 2> /dev/null || true)
+awk -F '\t' -v d="$DEFAULT" -v g="$GOOD" -v n="$EIGHT_FIT_KEEP" '
+	{ line[NR] = $0; lab[NR] = $1; rel[NR] = $2 }
+	END {
+		c = 0
+		for (i = 1; i <= NR; i++) if (lab[i] == d) { print line[i]; used[i] = 1; c++; break }
+		if (c == 0) exit 3
+		for (i = 1; i <= NR && c < n; i++) if (!used[i] && g != "" && rel[i] == g) { print line[i]; used[i] = 1; c++ }
+		for (i = 1; i <= NR && c < n; i++) if (!used[i]) { print line[i]; used[i] = 1; c++ }
+	}' "$T/menu" > "$T/keep" || fail "$CONF: the default entry $DEFAULT is not in the menu"
+
+# ---------------------------------------------------------------- 2. what boot_b should hold
+# FIT file name of each kept entry: a hash over everything that goes into it
+relsan() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
+: > "$T/want"
+while IFS="$TAB" read -r label rel k i f append; do
+	stamp=$({
+		echo "eight-fit v1 kernel-load=$EIGHT_FIT_KERNEL_LOAD fdt-load=$EIGHT_FIT_FDT_LOAD gzip"
+		sha "$k"
+		sha "$i"
+		sha "$f"
+	} | sha256sum | cut -c1-8)
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$rel" "$k" "$i" "$f" "debian-$(relsan "$rel")-$stamp.itb" "$append" >> "$T/want"
+done < "$T/keep"
+stock_ok() { # the vendor kernel's copy on boot_b: there, and of the recorded size
+	[ -f "$UB/$EIGHT_STOCK_FIT" ] || return 1
+	[ ! -s "$STATE/fit/$EIGHT_STOCK_FIT.sha256" ] || [ "$(fsize "$UB/$EIGHT_STOCK_FIT")" = "$(sed -n 2p "$STATE/fit/$EIGHT_STOCK_FIT.sha256")" ]
+}
+gen_conf() { # $1 = file with the FIT names to include ("" = all of $T/want); stdout = the extlinux.conf
+	# exactly the shape of the vendor's own file: default, then label / kernel / append
+	echo "default $DEFAULT"
+	while IFS="$TAB" read -r label rel k i f name append; do
+		[ -z "$1" ] || grep -qxF "$name" "$1" || continue
+		echo "label $label"
+		echo "   kernel /$name"
+		echo "   append $append"
+	done < "$T/want"
+	if stock_ok; then
+		echo "label $EIGHT_STOCK_LABEL"
+		echo "   kernel /$EIGHT_STOCK_FIT"
+		echo "   append $EIGHT_STOCK_APPEND"
+	fi
+}
+
+# ---------------------------------------------------------------- 3. boot_b
+if ! mountpoint -q "$UB"; then
+	if [ -n "${EIGHT_UBOOT_PLAIN_DIR:-}" ] && [ -d "$UB" ]; then
+		: # tests: an ordinary directory
+	elif [ -n "$CHECK" ]; then
+		fail "$UB is not mounted"
+	elif mount "$UB" 2> /dev/null; then
+		MOUNTED_HERE=1
+	else
+		fail "$UB is not mounted and 'mount $UB' failed (fstab: PARTLABEL=boot_b)"
+	fi
+fi
+gen_conf "" > "$T/extlinux.conf"
+insync() {
+	[ -f "$UB/extlinux/extlinux.conf" ] && cmp -s "$T/extlinux.conf" "$UB/extlinux/extlinux.conf" || return 1
+	while IFS="$TAB" read -r label rel k i f name append; do
+		[ -f "$UB/$name" ] || return 1
+		[ ! -s "$STATE/fit/$name.sha256" ] || [ "$(fsize "$UB/$name")" = "$(sed -n 2p "$STATE/fit/$name.sha256")" ] || return 1
+	done < "$T/want"
+	return 0
+}
+stale() { # files of ours on boot_b that the new menu does not name
+	for p in "$UB"/debian-*.itb "$UB"/debian-*.itb.new "$UB"/extlinux/extlinux.conf.new; do
+		[ -e "$p" ] || continue
+		n=${p##*/}
+		cut -f6 "$T/want" | grep -qxF "$n" || echo "$p"
+	done
+}
+foreign() { # anything else on boot_b (the vendor's old slot b kernel, files of boot tests)
+	find "$UB" -mindepth 1 ! -name 'debian-*.itb' ! -name "$EIGHT_STOCK_FIT" ! -path "$UB/extlinux" ! -path "$UB/extlinux/extlinux.conf" 2> /dev/null | sort -r
+}
+verify_all() {
+	_bad=0
+	while IFS="$TAB" read -r label rel k i f name append; do
+		if [ ! -s "$STATE/fit/$name.sha256" ]; then
+			say "verify: $name: no recorded sha256 ($STATE/fit/$name.sha256)"
+			_bad=1
+		elif [ "$(sha_direct "$UB/$name")" = "$(sed -n 1p "$STATE/fit/$name.sha256")" ]; then
+			say "verify: $name: sha256 matches ($(mb "$(fsize "$UB/$name")") MB)"
+		else
+			say "verify: $name: SHA256 MISMATCH on $UB"
+			_bad=1
+		fi
+	done < "$T/want"
+	if [ -f "$UB/$EIGHT_STOCK_FIT" ] && [ -s "$STATE/fit/$EIGHT_STOCK_FIT.sha256" ]; then
+		if [ "$(sha_direct "$UB/$EIGHT_STOCK_FIT")" = "$(sed -n 1p "$STATE/fit/$EIGHT_STOCK_FIT.sha256")" ]; then
+			say "verify: $EIGHT_STOCK_FIT: sha256 matches ($(mb "$(fsize "$UB/$EIGHT_STOCK_FIT")") MB)"
+		else
+			say "verify: $EIGHT_STOCK_FIT: SHA256 MISMATCH on $UB"
+			_bad=1
+		fi
+	fi
+	return $_bad
+}
+report() {
+	say "$UB: $(for _p in "$UB"/debian-*.itb; do [ -e "$_p" ] && printf '%s ' "${_p##*/}"; done)$(stock_ok && echo "$EIGHT_STOCK_FIT " || echo "(NO $EIGHT_STOCK_FIT: no vendor fallback entry) ")+ extlinux/extlinux.conf, default $DEFAULT = $(awk -F '\t' -v d="$DEFAULT" '$1 == d { print $2 }' "$T/want"); $(($(df -k --output=avail "$UB" | tail -n 1) / 1024)) MB free of $(($(df -k --output=size "$UB" | tail -n 1) / 1024)) MB"
+}
+
+if insync && [ -z "$(stale)" ] && { [ -z "$PURGE" ] || [ -z "$(foreign)" ]; }; then
+	if [ -n "$VERIFY" ]; then verify_all || fail "a FIT image on $UB does not match what was written (see above); delete it and run eight-boot-sync"; fi
+	say "in sync"
+	report
+	finish 0
+fi
+if [ -n "$CHECK" ]; then
+	say "CHECK: $UB does not match $CONF"
+	while IFS="$TAB" read -r label rel k i f name append; do
+		say "  $label $rel -> $name: $([ -f "$UB/$name" ] && echo present || echo MISSING)"
+	done < "$T/want"
+	finish 1
+fi
+
+if mountpoint -q "$UB" && findmnt -no OPTIONS "$UB" | tr ',' '\n' | grep -qx ro; then
+	mount -o remount,rw "$UB" || fail "cannot remount $UB read-write"
+	REMOUNT_RO=1
+fi
+avail_kb() { df -k --output=avail "$UB" | tail -n 1 | tr -d ' '; }
+
+# ---------------------------------------------------------------- 4. build + copy
+mkdir -p "$WORK" "$STATE/fit" "$UB/extlinux" || fail "cannot create $WORK, $STATE/fit or $UB/extlinux"
+rm -f "$WORK"/*.itb "$WORK"/*.its "$WORK"/Image.gz
+curdef() { # the file the extlinux.conf on boot_b boots by default: never removed before that file is replaced
+	awk '$1 == "default" { d = $2 } $1 == "label" { l = $2 } $1 == "kernel" && l == d { sub(/^\//, "", $2); print $2; exit }' "$UB/extlinux/extlinux.conf" 2> /dev/null
+}
+make_room() { # $1 = kB needed, $2 = "all": also FIT images the new menu wants (they are built again later)
+	_cur=$(curdef)
+	for p in "$UB"/debian-*.itb.new "$UB"/debian-*.itb; do
+		[ -e "$p" ] || continue
+		[ "$(avail_kb)" -lt "$1" ] || break
+		n=${p##*/}
+		[ "$n" != "$_cur" ] || continue
+		if cut -f6 "$T/want" | grep -qxF "$n"; then
+			[ "$2" = all ] || continue
+			grep -qxF "$n" "$T/have.names" 2> /dev/null && continue
+		fi
+		say "making room on $UB: removing $n"
+		rm -f "$p" "$STATE/fit/$n.sha256"
+	done
+	sync -f "$UB" 2> /dev/null || sync
+	[ "$(avail_kb)" -ge "$1" ]
+}
+initrd_wdt() { # $1 = initrd: does its first init-top script take the watchdog over?
+	# (the initrd is several cpio archives - modules uncompressed, the rest compressed -
+	# so it is unpacked with the tool that made it, into RAM)
+	_d="${T:?}/initrd"
+	rm -rf "$_d"
+	mkdir "$_d" || return 2
+	WDT_WHY=
+	if ! unmkinitramfs "$1" "$_d" > /dev/null 2>&1; then
+		WDT_WHY="unmkinitramfs cannot unpack it"
+	else
+		_m=$(find "$_d" -maxdepth 2 -name init -type f | head -n 1)
+		_m=${_m%/init}
+		_o=$(sed -n 1p "$_m/scripts/init-top/ORDER" 2> /dev/null)
+		case "$_o" in
+		*/scripts/init-top/00-eight-wdt*) ;;
+		*) WDT_WHY="its first init-top script is not 00-eight-wdt (scripts/init-top/ORDER starts with '$_o')" ;;
+		esac
+		[ -n "$WDT_WHY" ] || find "$_d" -name 'mtk_wdt.ko*' | grep -q . || WDT_WHY="it has no mtk_wdt module"
+	fi
+	rm -rf "$_d"
+	[ -z "$WDT_WHY" ]
+}
+present() { # $1 = FIT name: on boot_b, complete
+	[ -f "$UB/$1" ] && [ -s "$STATE/fit/$1.sha256" ] && [ "$(fsize "$UB/$1")" = "$(sed -n 2p "$STATE/fit/$1.sha256")" ]
+}
+build() { # label rel kernel initrd fdt name required(yes|no); returns 1 when it was left out for lack of space
+	_label=$1 rel=$2 k=$3 i=$4 f=$5 name=$6 _req=$7
+	present "$name" && return 0
+	say "building $name: kernel $k ($(mb "$(fsize "$k")") MB), initrd $i ($(mb "$(fsize "$i")") MB), fdt $f"
+	# the kernel: an arm64 Image, gzip'd for the FIT
+	case "$(od -An -tx1 -N2 "$k" | tr -d ' ')" in
+	1f8b)
+		gzip -dc "$k" 2> /dev/null | od -An -c -j56 -N4 | tr -d ' ' | grep -q 'ARMd' || fail "$k is gzip, but not of an arm64 Image"
+		ksz=$(gzip -dc "$k" | wc -c)
+		cp "$k" "$WORK/Image.gz" || fail "cannot copy $k to $WORK"
+		;;
+	*)
+		od -An -c -j56 -N4 "$k" | tr -d ' ' | grep -q 'ARMd' || fail "$k is not an arm64 Image"
+		ksz=$(fsize "$k")
+		gzip -9 -n -c "$k" > "$WORK/Image.gz" || fail "gzip of $k failed (space in $WORK?)"
+		;;
+	esac
+	[ "$ksz" -le "$EIGHT_FIT_MAX_KERNEL" ] || fail "kernel $rel is $(mb "$ksz") MB unpacked: more than the vendor U-Boot unpacks ($(mb "$EIGHT_FIT_MAX_KERNEL") MB)"
+	# the vendor U-Boot resets in bootm when the device tree reserves many memory regions
+	nres=$(fdtget -l "$f" /reserved-memory 2> /dev/null | grep -c .) || true
+	nmr=$(dtc -I dtb -O dts "$f" 2> /dev/null | grep -c '^/memreserve/') || true
+	[ "$((nres + nmr))" -le "$EIGHT_FIT_MAX_RESERVED" ] || fail "$f reserves $((nres + nmr)) memory regions ($nres node(s) under /reserved-memory: $(fdtget -l "$f" /reserved-memory 2> /dev/null | tr '\n' ' '), $nmr /memreserve/ entr(ies)).
+The vendor U-Boot resets while it starts a kernel with such a device tree; it is proven with $EIGHT_FIT_MAX_RESERVED (secmon, optee, one eightram).
+Nothing was written for $rel. Use a board device tree with at most $EIGHT_FIT_MAX_RESERVED reserved regions (dts/mt8365-eight-pod.dts)."
+	if [ "$EIGHT_FIT_REQUIRE_WDT" = yes ]; then
+		# U-Boot leaves the watchdog running (16 s): the initrd must load mtk_wdt before anything else
+		initrd_wdt "$i" || fail "$i: $WDT_WHY.
+The watchdog U-Boot leaves running would reset the box before the system is up.
+Check /etc/initramfs-tools (scripts/init-top/00-eight-wdt, hooks/eight) and run: update-initramfs -u -k $rel"
+	fi
+	cat > "$WORK/fit.its" << ITS
+/dts-v1/;
+/ {
+	description = "Debian GNU/Linux $rel (Eight Pod, MT8365)";
+	#address-cells = <1>;
+	images {
+		kernel-1 {
+			description = "Linux kernel";
+			data = /incbin/("$WORK/Image.gz");
+			type = "kernel";
+			arch = "arm64";
+			os = "linux";
+			compression = "gzip";
+			load = <$EIGHT_FIT_KERNEL_LOAD>;
+			entry = <$EIGHT_FIT_KERNEL_LOAD>;
+			hash-1 { algo = "sha256"; };
+		};
+		fdt-1 {
+			description = "Flattened Device Tree blob";
+			data = /incbin/("$f");
+			type = "flat_dt";
+			arch = "arm64";
+			compression = "none";
+			load = <$EIGHT_FIT_FDT_LOAD>;
+			hash-1 { algo = "sha256"; };
+		};
+		ramdisk-1 {
+			description = "initramfs";
+			data = /incbin/("$i");
+			type = "ramdisk";
+			arch = "arm64";
+			os = "linux";
+			compression = "none";
+			hash-1 { algo = "sha256"; };
+		};
+	};
+	configurations {
+		default = "conf-1";
+		conf-1 {
+			description = "1 Linux kernel, FDT blob, ramdisk";
+			kernel = "kernel-1";
+			fdt = "fdt-1";
+			ramdisk = "ramdisk-1";
+			hash-1 { algo = "sha256"; };
+		};
+	};
+};
+ITS
+	mkimage -f "$WORK/fit.its" "$WORK/$name" > "$WORK/mkimage.log" 2>&1 || { sed 's/^/    /' "$WORK/mkimage.log"; fail "mkimage failed for $rel"; }
+	mkimage -l "$WORK/$name" > "$WORK/mkimage-l.log" 2>&1 && grep -q 'Hash value' "$WORK/mkimage-l.log" || fail "mkimage -l does not accept $WORK/$name"
+	rm -f "$WORK/Image.gz"
+	size=$(fsize "$WORK/$name")
+	sum=$(sha "$WORK/$name")
+	# U-Boot loads the file at kernel_addr_r and unpacks the kernel from there to its load address
+	[ $((EIGHT_FIT_FILE_ADDR + size + 1048576)) -lt $((EIGHT_FIT_KERNEL_LOAD)) ] && [ "$size" -lt $((256 * 1048576)) ] || fail "$name is $(mb "$size") MB: loaded at $EIGHT_FIT_FILE_ADDR it would reach the kernel's load address $EIGHT_FIT_KERNEL_LOAD (or is over 256 MB)"
+	need=$((size / 1024 + EIGHT_FIT_RESERVE_KB))
+	if [ "$(avail_kb)" -lt "$need" ]; then
+		make_room "$need" stale || { [ "$_req" = yes ] && make_room "$need" all; } || {
+			rm -f "$WORK/$name" "$WORK/fit.its"
+			[ "$_req" = yes ] || return 1
+			fail "not enough space on $UB for $name: need $((need / 1024)) MB, $(($(avail_kb) / 1024)) MB free
+(one FIT image is $(mb "$size") MB; $UB keeps the one U-Boot boots now until the new one is complete)"
+		}
+	fi
+	cp "$WORK/$name" "$UB/$name.new" && sync "$UB/$name.new" || { rm -f "$UB/$name.new"; fail "copying $name to $UB failed"; }
+	sync -f "$UB" 2> /dev/null || sync
+	back=$(sha_direct "$UB/$name.new")
+	[ "$back" = "$sum" ] || { rm -f "$UB/$name.new"; fail "$name reads back from $UB with a different sha256 ($back, written $sum)"; }
+	mv -f "$UB/$name.new" "$UB/$name" || fail "cannot rename $name.new on $UB"
+	printf '%s\n%s\n' "$sum" "$size" > "$STATE/fit/$name.sha256"
+	rm -f "$WORK/$name" "$WORK/fit.its"
+	say "$name: $(mb "$size") MB on $UB, sha256 read back ok"
+	return 0
+}
+write_conf() { # the menu U-Boot reads: the entries of $T/have.names, in the order of $T/want
+	gen_conf "$T/have.names" > "$T/extlinux.new"
+	cmp -s "$T/extlinux.new" "$UB/extlinux/extlinux.conf" 2> /dev/null && return 0
+	# new file next to the old one, on the medium; then one rename; then the directory
+	cp "$T/extlinux.new" "$UB/extlinux/extlinux.conf.new" && sync "$UB/extlinux/extlinux.conf.new" || fail "cannot write extlinux.conf.new on $UB"
+	cmp -s "$T/extlinux.new" "$UB/extlinux/extlinux.conf.new" || fail "extlinux.conf.new reads back differently from $UB"
+	mv -f "$UB/extlinux/extlinux.conf.new" "$UB/extlinux/extlinux.conf" || fail "cannot rename extlinux.conf.new on $UB"
+	sync "$UB/extlinux" 2> /dev/null
+	sync -f "$UB" 2> /dev/null || sync
+	say "extlinux.conf on $UB replaced: default $DEFAULT; labels: $(sed -n 's/^label //p' "$T/extlinux.new" | tr '\n' ' ')"
+}
+
+# the default entry must make it; the others are left out for now if there is no room
+: > "$T/have.names"
+: > "$T/later"
+first=yes
+while IFS="$TAB" read -r label rel k i f name append <&3; do
+	if build "$label" "$rel" "$k" "$i" "$f" "$name" "$first"; then
+		echo "$name" >> "$T/have.names"
+	else
+		say "no room on $UB for $name yet (entry $label, $rel): after the old images are gone"
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$rel" "$k" "$i" "$f" "$name" "$append" >> "$T/later"
+	fi
+	first=no
+done 3< "$T/want"
+sync -f "$UB" 2> /dev/null || sync
+
+# ---------------------------------------------------------------- 5. the menu U-Boot reads
+write_conf
+
+# ---------------------------------------------------------------- 6. what nothing names any more
+stale | while read -r p; do
+	say "removing ${p##*/}"
+	rm -f "$p" "$STATE/fit/${p##*/}.sha256"
+done
+if [ -n "$PURGE" ]; then
+	foreign | while read -r p; do
+		if [ -d "$p" ]; then rmdir "$p" 2> /dev/null || true; else say "removing ${p#"$UB"/} (not this script's: left from before the install)"; rm -f "$p"; fi
+	done
+fi
+sync -f "$UB" 2> /dev/null || sync
+if [ -s "$T/later" ]; then
+	LEFT=
+	while IFS="$TAB" read -r label rel k i f name append <&3; do
+		if build "$label" "$rel" "$k" "$i" "$f" "$name" no; then
+			echo "$name" >> "$T/have.names"
+		else
+			LEFT="$LEFT $label=$rel"
+		fi
+	done 3< "$T/later"
+	write_conf
+	[ -z "$LEFT" ] || loud << MSG
+NO ROOM ON $UB FOR A SECOND KERNEL
+left out:$LEFT
+U-Boot has only the default entry ($DEFAULT) to boot. The initrd is probably
+too big: see MODULES in /etc/initramfs-tools/initramfs.conf.
+MSG
+fi
+for s in "$STATE"/fit/*.sha256; do
+	[ -e "$s" ] || continue
+	n=${s##*/}
+	[ -e "$UB/${n%.sha256}" ] || rm -f "$s"
+done
+rm -f "$WORK"/mkimage.log "$WORK"/mkimage-l.log
+rmdir "$WORK" 2> /dev/null || true
+
+cmp -s "$T/extlinux.new" "$UB/extlinux/extlinux.conf" || fail "after the sync $UB/extlinux/extlinux.conf is not what was written"
+while read -r name; do
+	present "$name" || fail "after the sync $name is not complete on $UB"
+done < "$T/have.names"
+if [ -n "$VERIFY" ]; then verify_all || fail "a FIT image on $UB does not match what was written (see above)"; fi
+report
+finish 0

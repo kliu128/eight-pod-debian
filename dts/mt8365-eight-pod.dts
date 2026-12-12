@@ -90,20 +90,18 @@
 		};
 
 		/*
-		 * RAM-test only: eight 2 MiB regions the kernel leaves alone.
-		 * eight-ramlog keeps a copy of the current logs in each of them.
-		 * They survive a SoC reset and are read back from a stock-kernel
-		 * kexec visit (device/ramfetch.sh).  Keep in sync with
-		 * image/src/ramlog.c and device/ram.py.
+		 * One 2 MiB region the kernel leaves alone.  eight-ramlog keeps a copy
+		 * of the current logs in it; it survives a SoC reset and is read back
+		 * from a stock-kernel kexec visit (device/ramfetch.sh).
+		 *
+		 * Only one: the hub's U-Boot tracks at most eight memory reservations
+		 * while it starts a kernel (itself, the kernel, the initrd, this file,
+		 * and every node here).  With eight regions here it could not place the
+		 * device tree and reset; with one, it boots (both seen on the hub).
+		 * Do not add reserved-memory nodes without testing a boot from U-Boot.
+		 * The address must be one of those in image/src/ramlog.c and device/ram.py.
 		 */
-		eightram@58000000 { no-map; reg = <0 0x58000000 0 0x200000>; };
 		eightram@70000000 { no-map; reg = <0 0x70000000 0 0x200000>; };
-		eightram@90000000 { no-map; reg = <0 0x90000000 0 0x200000>; };
-		eightram@b0000000 { no-map; reg = <0 0xb0000000 0 0x200000>; };
-		eightram@d0000000 { no-map; reg = <0 0xd0000000 0 0x200000>; };
-		eightram@e8000000 { no-map; reg = <0 0xe8000000 0 0x200000>; };
-		eightram@110000000 { no-map; reg = <0x1 0x10000000 0 0x200000>; };
-		eightram@130000000 { no-map; reg = <0x1 0x30000000 0 0x200000>; };
 	};
 
 	/* Board NTC on SoC AUXADC channel 0 (as vendor "ntc@0") */

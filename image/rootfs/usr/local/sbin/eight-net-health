@@ -11,6 +11,22 @@
 # (counted from boot at first), return to the stock OS. Every probe runs under a
 # timeout (a stuck driver can block iw/ip for ever); eight-wdt-guard resets the SoC
 # if /run/eight-net-ok is not refreshed for HEALTH_MIN*60+150 s, whatever happens here.
+#
+# INSTALLED SYSTEM (/etc/eight-installed): the hub does not go back to the stock OS because the
+# network is down (a reset boots Debian again; U-Boot does the counting, see
+# /usr/local/lib/eight/policy.sh). The requirements are EIGHT_HEALTH_REQUIRE of
+# /etc/default/eight-boot, and an unhealthy network is handled in steps:
+#   after EIGHT_OUTAGE_RESTART_S (180)   restart wpa_supplicant + NetworkManager (or tailscaled,
+#                                        when only Tailscale is down)
+#   after EIGHT_OUTAGE_REBIND_S (480)    re-probe the WiFi card once per boot (eight-wifi-rebind),
+#                                        only after the network had proven itself in this boot
+#   then  never proven in this boot      reboot at uptime EIGHT_BOOT_NET_LIMIT_S (600): U-Boot
+#                                        counts the boot as failed
+#         proven, or the boot continues  reboot after EIGHT_OUTAGE_REBOOT_S (1800), at most once
+#         an outage                      per EIGHT_OUTAGE_REBOOT_EVERY_S (21600); otherwise stay
+#                                        up and start over with the restart step
+# /run/eight-net-proven is written once the network has held for EIGHT_HEALTHY_HOLD_S (120).
+# Nothing is done during a maintenance window (eight-boot-health maintenance <minutes>).
 HEALTH_MIN=5
 HEALTH_REQUIRE="wifi route reach tailscale"
 [ -r /etc/eight-test.env ] && . /etc/eight-test.env
@@ -63,6 +79,169 @@ check() {
 	[ -z "$why" ]
 }
 
+# ---------------------------------------------------------------- installed system
+inst_restart() { # step 1: restart the services of whatever is down
+	case "$why" in
+	*wifi=* | *route=* | *reach=*)
+		echo "eight-net-health: unhealthy for ${dur}s:$why -> restarting wpa_supplicant and NetworkManager"
+		timeout -k 5 60 systemctl try-restart wpa_supplicant.service
+		timeout -k 5 90 systemctl restart NetworkManager.service
+		e8_record outage-step "restart-network after=${dur}s"
+		;;
+	*tailscale=*)
+		echo "eight-net-health: unhealthy for ${dur}s:$why -> restarting tailscaled"
+		timeout -k 5 90 systemctl restart tailscaled.service
+		e8_record outage-step "restart-tailscaled after=${dur}s"
+		;;
+	*)
+		echo "eight-net-health: unhealthy for ${dur}s:$why -> restarting NetworkManager"
+		timeout -k 5 90 systemctl restart NetworkManager.service
+		e8_record outage-step "restart-network after=${dur}s"
+		;;
+	esac
+}
+
+inst_rebind() { # step 2: re-probe the WiFi card, at most once per boot
+	skip=
+	case "$why" in *wifi=* | *route=* | *reach=*) ;; *) skip="WiFi itself is up" ;; esac
+	[ "$proven" = 1 ] || skip="the card was probed at boot and the network has not worked since"
+	[ "$rebound" = 0 ] || skip="already done once in this boot"
+	case "$EIGHT_OUTAGE_REBIND" in
+	yes) ;;
+	auto) [ -e "$E8_REBIND_PROVEN" ] || skip="eight-wifi-rebind has not been run successfully by hand on this hardware yet (EIGHT_OUTAGE_REBIND=auto)" ;;
+	*) skip="EIGHT_OUTAGE_REBIND=$EIGHT_OUTAGE_REBIND" ;;
+	esac
+	if [ -n "$skip" ]; then
+		echo "eight-net-health: unhealthy for ${dur}s: WiFi card not re-probed ($skip)"
+		return
+	fi
+	rebound=1
+	echo "eight-net-health: unhealthy for ${dur}s:$why -> re-probing the WiFi card (eight-wifi-rebind)"
+	timeout -k 10 240 /usr/local/sbin/eight-wifi-rebind --from-ladder
+	rc=$?
+	echo "eight-net-health: eight-wifi-rebind ended with status $rc"
+	e8_record outage-step "wifi-rebind status=$rc after=${dur}s"
+}
+
+inst_main() {
+	[ -x "$TS" ] || TS=$(command -v tailscale 2> /dev/null || echo "$TS")
+	proven=0
+	[ -e "$E8_NETPROVEN" ] && proven=1
+	cont=0
+	[ -e "$E8_OUTAGE_PENDING" ] && cont=1
+	state=init
+	streak=0  # uptime at which the current healthy streak began
+	out=0     # uptime at which the current outage began (0: not healthy yet in this boot)
+	lad=0     # uptime at which the current round of steps began
+	step=0    # steps done in this round: 1 = services restarted, 2 = WiFi card step
+	due=0     # the outage has lasted long enough for a reboot
+	told=0
+	rebound=0
+	mtold=0
+	echo "eight-net-health: installed system: require [$HEALTH_REQUIRE]; hold ${EIGHT_HEALTHY_HOLD_S}s; restart after ${EIGHT_OUTAGE_RESTART_S}s, WiFi card after ${EIGHT_OUTAGE_REBIND_S}s ($EIGHT_OUTAGE_REBIND); reboot: never proven at uptime ${EIGHT_BOOT_NET_LIMIT_S}s, outage after ${EIGHT_OUTAGE_REBOOT_S}s (one per ${EIGHT_OUTAGE_REBOOT_EVERY_S}s)$([ $cont = 1 ] && echo '; THIS BOOT CONTINUES AN OUTAGE')"
+	while :; do
+		now=$(uptime_s)
+		if check; then
+			if [ "$state" != ok ]; then
+				if [ "$state" = lost ]; then
+					echo "eight-net-health: healthy again at uptime ${now}s (outage: $((now - out))s)"
+					e8_record outage-over "lasted=$((now - out))s"
+				else
+					echo "eight-net-health: healthy at uptime ${now}s"
+				fi
+				state=ok
+				streak=$now
+				rm -f "$E8_LADDER"
+			fi
+			echo "$now" > /run/eight-net-ok.tmp && mv /run/eight-net-ok.tmp /run/eight-net-ok
+			if [ "$proven" = 0 ] && [ $((now - streak)) -ge "$EIGHT_HEALTHY_HOLD_S" ]; then
+				proven=1
+				echo "$now" > "$E8_NETPROVEN"
+				echo "eight-net-health: the network has held for ${EIGHT_HEALTHY_HOLD_S}s: proven for this boot"
+				if [ "$cont" = 1 ]; then
+					rm -f "$E8_OUTAGE_PENDING"
+					cont=0
+					e8_record outage-over "network back in the boot after an outage reboot"
+				fi
+			fi
+			step=0 due=0 told=0
+		else
+			if [ "$state" = ok ]; then
+				echo "eight-net-health: lost:$why"
+				state=lost
+				out=$now
+				lad=$now
+				step=0
+			elif [ "$state" = init ]; then
+				state=down
+			fi
+			m=$(e8_maint_until)
+			if [ "$m" -gt "$now" ]; then
+				if [ "$mtold" != "$m" ]; then
+					echo "eight-net-health: maintenance window until uptime ${m}s: nothing is done about the network"
+					mtold=$m
+				fi
+				echo "unhealthy:$why; maintenance window until uptime ${m}s" > "$E8_LADDER"
+			else
+				# the clocks start again at the end of a maintenance window
+				if [ "$m" -gt "$out" ]; then out=$m; fi
+				if [ "$m" -gt "$lad" ]; then lad=$m step=0; fi
+				dur=$((now - out))
+				age=$((now - lad))
+				if [ "$step" -lt 1 ] && [ "$age" -ge "$EIGHT_OUTAGE_RESTART_S" ]; then
+					step=1
+					inst_restart
+				elif [ "$step" -lt 2 ] && [ "$age" -ge "$EIGHT_OUTAGE_REBIND_S" ]; then
+					step=2
+					inst_rebind
+				fi
+				now=$(uptime_s)
+				dur=$((now - out))
+				if [ "$proven" = 0 ] && [ "$cont" = 0 ]; then
+					echo "unhealthy since boot:$why; not proven in this boot: reboot at uptime $((m + EIGHT_BOOT_NET_LIMIT_S))s" > "$E8_LADDER"
+					if [ "$dur" -ge "$EIGHT_BOOT_NET_LIMIT_S" ]; then
+						echo "eight-net-health: the network has not proven itself by uptime ${now}s:$why -> reboot (U-Boot counts this boot as failed)"
+						e8_record never-healthy-reboot "$(echo "$why" | tr ' ' ',')"
+						e8_reboot_now eight-net-health
+					fi
+				else
+					[ "$dur" -ge "$EIGHT_OUTAGE_REBOOT_S" ] && due=1
+					echo "unhealthy for ${dur}s:$why; steps done in this round: $step; reboot due: $due$([ $cont = 1 ] && echo '; this boot continues an outage')" > "$E8_LADDER"
+					if [ "$due" = 1 ]; then
+						if e8_outage_reboot_allowed; then
+							echo "eight-net-health: unhealthy for ${dur}s:$why -> reboot (last outage reboot: $E8_SINCE$([ "$E8_SINCE" = never ] || echo ' s ago'))"
+							date +%s > "$E8_OUTAGE_STAMP"
+							: > "$E8_OUTAGE_PENDING"
+							e8_record outage-reboot "after=${dur}s $(echo "$why" | tr ' ' ',')"
+							e8_reboot_now eight-net-health
+						fi
+						if [ "$told" = 0 ]; then
+							echo "eight-net-health: unhealthy for ${dur}s, but the last outage reboot was ${E8_SINCE}s ago (at most one per ${EIGHT_OUTAGE_REBOOT_EVERY_S}s): staying up"
+							e8_record outage-reboot-refused "after=${dur}s last=${E8_SINCE}s"
+							told=1
+						fi
+					fi
+					# a new round of the restart step every EIGHT_OUTAGE_REBOOT_S
+					if [ "$age" -ge "$EIGHT_OUTAGE_REBOOT_S" ]; then lad=$now step=0; fi
+				fi
+			fi
+		fi
+		sleep 5
+	done
+}
+
+if [ -e /etc/eight-installed ]; then
+	if [ -r /usr/local/lib/eight/policy.sh ]; then
+		. /usr/local/lib/eight/policy.sh
+		e8_settings
+		HEALTH_REQUIRE=$EIGHT_HEALTH_REQUIRE
+		inst_main
+		exit 1
+	fi
+	echo "eight-net-health: installed system, but /usr/local/lib/eight/policy.sh is missing: RAM-mode rules apply"
+fi
+
+# ---------------------------------------------------------------- RAM test system
 last_ok=0
 state=init
 echo "eight-net-health: require [$HEALTH_REQUIRE], limit ${LIMIT}s"

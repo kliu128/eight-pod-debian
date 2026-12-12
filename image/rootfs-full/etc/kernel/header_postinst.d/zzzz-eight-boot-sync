@@ -1,0 +1,9 @@
+#!/bin/sh
+# Eight Pod: runs last in /etc/kernel/postinst.d, postrm.d and header_postinst.d, after
+# zz-u-boot-menu (u-boot-update) and zzz-eight-menu-guard have settled the Debian boot menu.
+# On an installed system it brings the U-Boot boot partition (boot_b: FIT images +
+# extlinux.conf) in line with that menu; in the RAM image it does nothing.
+# Never fails the kernel package.
+[ -x /usr/local/sbin/eight-boot-sync ] || exit 0
+/usr/local/sbin/eight-boot-sync --hook "$(basename "$(dirname "$0")") ${1:-}" >&2 || true
+exit 0

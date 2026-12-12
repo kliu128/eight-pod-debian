@@ -1,0 +1,5 @@
+# Booting an installed system through the vendor U-Boot (eight-boot-sync, eight-fw-setenv,
+# eight-install).
+u-boot-tools        # mkimage, dumpimage: the FIT images U-Boot loads from boot_b
+libubootenv-tool    # fw_printenv, fw_setenv: the U-Boot environment in mmcblk0boot1
+dosfstools          # fsck.vfat: boot_b is a FAT file system

@@ -1,7 +1,10 @@
 
-  Eight Pod - Debian running from RAM (nothing here is persistent).
-    eight-hold              show the dead-man timer
-    eight-hold <minutes>    re-arm it        eight-hold off   disable it
-    eight-return.sh ok      clean reboot back to the stock OS
-    systemctl stop net-health   before taking WiFi/Tailscale down on purpose
+  Eight Pod - Debian.
+    Installed in slot b (/etc/eight-installed exists):
+      eight-slot status         what runs, what boots next
+      eight-slot stock --reboot back to the stock OS (slot a)
+      eight-boot-health status  the boot and network health rules
+    Running from RAM (no /etc/eight-installed; nothing is persistent):
+      eight-hold [<minutes>|off]  the dead-man timer
+      eight-return.sh ok          clean reboot back to the stock OS
 

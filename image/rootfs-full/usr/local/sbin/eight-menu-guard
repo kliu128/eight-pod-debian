@@ -17,6 +17,10 @@
 #
 # When the default entry becomes a different kernel a trial boot is armed
 # (eight-boot-trial arm, which writes the U-Boot environment through eight-fw-setenv).
+# On the installed system every boot is a trial anyway: "arm" only notes the kernel there
+# and nothing is written. The check itself is the same in both: the box is reachable over
+# WiFi only, so the default entry must have the module and an initrd. On the installed
+# system what U-Boot reads is made from this menu afterwards (eight-boot-sync).
 #
 #   --hook <who>   called from a package hook: say who, always exit 0
 #   --check        change nothing, only report

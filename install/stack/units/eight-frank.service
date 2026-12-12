@@ -1,0 +1,37 @@
+# Stock frank.service on Debian's libraries (libnats comes from /opt/eight-compat/lib).
+# Changed on purpose: Type=exec instead of notify (the set-up that was run on the hub),
+# restarts never give up, no CAP_SYS_BOOT, and the wait for Capybara is part of the main
+# command instead of an ExecStartPre: as a start job it would hold up eight-stack.target and
+# multi-user.target for as long as Capybara is not up. While it waits the unit is "active"
+# and logs "Waiting for capybara...".
+# It then waits up to 60 s for free-sleep's socket (dac.sock): Capybara is up sooner here
+# than on the stock OS, and frank otherwise logs connect errors until free-sleep listens.
+# frank.service is an alias of this unit: Capybara restarts frank under that name.
+[Unit]
+Description=Eight frankenfirmware (bridge to the pod's MCUs)
+After=eight-firewall.service eight-nats.service eight-uart-unhold.service
+Wants=eight-nats.service eight-uart-unhold.service
+Requires=eight-firewall.service
+PartOf=eight-stack.target
+RequiresMountsFor=/persistent /deviceinfo /var/volatile
+AssertPathIsMountPoint=/persistent
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+NotifyAccess=main
+SyslogIdentifier=frank
+WorkingDirectory=/persistent
+Environment=DAC_SOCKET=/persistent/deviceinfo/dac.sock
+Environment=LD_LIBRARY_PATH=/opt/eight-compat/lib
+# frank opens /dev/ttyS1 and /dev/ttyS2 by name; the kernel's numbering of the serial ports is
+# not stable. eight-uart-pin gives frank those names at fixed hardware addresses and does not
+# start it when it cannot check that.
+ExecStart=/usr/local/sbin/eight-uart-pin /bin/sh -c 'while [ ! -s /deviceinfo/capybara.run_info ]; do echo "Waiting for capybara..."; sleep 4; done; n=0; while [ ! -S /persistent/deviceinfo/dac.sock ] && [ $$n -lt 60 ]; do n=$$((n + 1)); sleep 1; done; exec /opt/eight/bin/frankenfirmware'
+Restart=always
+RestartSec=13
+KillMode=control-group
+CapabilityBoundingSet=~CAP_SYS_BOOT
+
+[Install]
+WantedBy=eight-stack.target

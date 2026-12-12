@@ -1,0 +1,2 @@
+# What the vendor + free-sleep software (install/stack) needs from Debian.
+sudo                # free-sleep calls the vendor tools through the sudo rules of the stock root

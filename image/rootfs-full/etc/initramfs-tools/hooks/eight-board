@@ -1,0 +1,45 @@
+#!/bin/sh
+# initramfs-tools hook (Eight Pod): every driver the board's device tree can bind.
+#
+# The root file system of an installed system is on the eMMC. Before mtk-sd can use it the
+# initrd has to bring up the chain below it (clocks, pin control, the PMIC and its
+# regulators, power domains), and initramfs-tools' MODULES=most picks modules by directory,
+# not by what this board needs. So: take every "compatible" string of the board device tree
+# (U_BOOT_FDT in /etc/default/u-boot), look each up in the kernel's modules.alias and add
+# the modules found. A few MB; no guessing which driver hides in which directory.
+PREREQ=""
+prereqs()
+{
+	echo "$PREREQ"
+}
+case $1 in
+prereqs)
+	prereqs
+	exit 0
+	;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+DTB=/boot/dtb/mt8365-eight-pod.dtb
+if [ -r /etc/default/u-boot ]; then
+	U_BOOT_FDT=
+	. /etc/default/u-boot
+	case "$U_BOOT_FDT" in /*) [ ! -r "$U_BOOT_FDT" ] || DTB=$U_BOOT_FDT ;; esac
+fi
+[ -n "${EIGHT_BOARD_DTB:-}" ] && DTB=$EIGHT_BOARD_DTB
+ALIASES=${MODULESDIR:-/lib/modules/${version}}/modules.alias
+if [ ! -r "$DTB" ] || [ ! -r "$ALIASES" ] || ! command -v dtc > /dev/null; then
+	echo "eight-board: no $DTB, no $ALIASES or no dtc - nothing added" >&2
+	exit 0
+fi
+MODS=$(dtc -I dtb -O dts "$DTB" 2> /dev/null | grep -o 'compatible = [^;]*;' | grep -o '"[^"]*"' | tr -d '"' | sort -u |
+	awk 'NR == FNR { want["of:N*T*C" $0] = 1; want["of:N*T*C" $0 "C*"] = 1; next }
+		$1 == "alias" && ($2 in want) { print $3 }' - "$ALIASES" | sort -u)
+N=0
+for m in $MODS; do
+	manual_add_modules "$m"
+	N=$((N + 1))
+done
+[ "${verbose:-n}" != y ] || echo "eight-board: $N modules for the compatibles of $DTB: $(echo $MODS)"
+exit 0

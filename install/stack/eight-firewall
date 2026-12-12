@@ -1,0 +1,96 @@
+#!/bin/sh
+# eight-firewall apply|remove|status
+#
+# What keeps the pod software off the internet on the stock OS, applied to this system from
+# the copies eight-stack-copy stored under /etc/eight/firewall at install time:
+#
+#   blocked-hosts       the host names stock's /etc/hosts points at 0.0.0.0 (the vendor's
+#                       cloud). "apply" makes sure /etc/hosts here does the same, every boot.
+#   iptables.rules      stock's packet filter. Its INPUT and OUTPUT rules go, in order, into
+#   ip6tables.rules     the chains eight-in and eight-out, which INPUT and OUTPUT then jump
+#                       to. Tailscale's own chains are left alone. In short: port 3000 only
+#                       over Tailscale; in from the local networks and the tailnet only; out
+#                       to the local networks, DNS, NTP, any UDP and TCP 443, nothing else.
+#
+# One rule is added in front of stock's outbound ones: apt's downloads (user _apt) may use
+# TCP 80 and 443, which stock's rules would otherwise reject (port 80).
+#
+# eight-firewall.service runs "apply" before the network comes up; every unit of the pod
+# software Requires= that service. If anything here fails, the rules are taken out again and
+# the exit status is 1: the pod software does not start and ssh stays reachable.
+D=/etc/eight/firewall
+HOSTS=${EIGHT_FIREWALL_HOSTS:-/etc/hosts}
+say() { echo "eight-firewall: $*"; }
+
+remove() {
+	for t in iptables ip6tables; do
+		$t -w -D INPUT -j eight-in 2> /dev/null
+		$t -w -D OUTPUT -j eight-out 2> /dev/null
+		$t -w -F eight-in 2> /dev/null; $t -w -X eight-in 2> /dev/null
+		$t -w -F eight-out 2> /dev/null; $t -w -X eight-out 2> /dev/null
+	done
+	return 0
+}
+
+blocked() { # the names in blocked-hosts, one per line
+	sed -e 's/#.*//' "$D/blocked-hosts" | tr -s ' \t' '\n\n' | sed '/^$/d'
+}
+
+host_is_blocked() { # $1 = name: does /etc/hosts send it to 0.0.0.0?
+	awk -v n="$1" '{ sub(/#.*/, "") } $1 == "0.0.0.0" { for (i = 2; i <= NF; i++) if ($i == n) f = 1 } END { exit !f }' "$HOSTS"
+}
+
+block_hosts() {
+	[ -r "$D/blocked-hosts" ] || { say "no $D/blocked-hosts"; return 1; }
+	for n in $(blocked); do
+		host_is_blocked "$n" && continue
+		grep -q '^# vendor cloud block (eight-firewall)' "$HOSTS" || printf '\n# vendor cloud block (eight-firewall), from the stock /etc/hosts\n' >> "$HOSTS" || return 1
+		echo "0.0.0.0 $n" >> "$HOSTS" || return 1
+		host_is_blocked "$n" || { say "could not block $n in $HOSTS"; return 1; }
+		say "added to $HOSTS: 0.0.0.0 $n"
+	done
+	return 0
+}
+
+load() { # $1 = iptables|ip6tables, $2 = stock rules file
+	[ -s "$2" ] || { say "no $2"; return 1; }
+	awk '/^\*/ { t = $1 } t == "*filter" && /^-A (INPUT|OUTPUT) / { n++ } END { exit !(n > 0) }' "$2" || { say "$2 has no INPUT/OUTPUT rules"; return 1; }
+	{
+		echo '*filter'
+		echo ':eight-in - [0:0]'
+		echo ':eight-out - [0:0]'
+		getent passwd _apt > /dev/null && echo '-A eight-out -p tcp -m owner --uid-owner _apt -m multiport --dports 80,443 -j ACCEPT'
+		awk '/^\*/ { t = $1 } t == "*filter" && /^-A (INPUT|OUTPUT) / { sub(/^-A INPUT /, "-A eight-in "); sub(/^-A OUTPUT /, "-A eight-out "); print }' "$2"
+		echo COMMIT
+	} > "/run/eight-firewall.$1"
+	"$1-restore" -w --noflush < "/run/eight-firewall.$1" || return 1
+	"$1" -w -C INPUT -j eight-in 2> /dev/null || "$1" -w -A INPUT -j eight-in || return 1
+	"$1" -w -C OUTPUT -j eight-out 2> /dev/null || "$1" -w -A OUTPUT -j eight-out || return 1
+}
+
+applied() {
+	for t in iptables ip6tables; do
+		$t -w -C INPUT -j eight-in 2> /dev/null && $t -w -C OUTPUT -j eight-out 2> /dev/null || return 1
+	done
+	[ -r "$D/blocked-hosts" ] || return 1
+	for n in $(blocked); do host_is_blocked "$n" || return 1; done
+	return 0
+}
+
+case "${1:-}" in
+apply)
+	if block_hosts && load iptables "$D/iptables.rules" && load ip6tables "$D/ip6tables.rules" && applied; then
+		say "applied: $(blocked | wc -l | tr -d ' ') blocked host name(s); IPv4 $(iptables -w -S eight-in | grep -c '^-A') in + $(iptables -w -S eight-out | grep -c '^-A') out rules, IPv6 $(ip6tables -w -S eight-in | grep -c '^-A') in + $(ip6tables -w -S eight-out | grep -c '^-A') out"
+	else
+		remove
+		say "FAILED: packet filter rules removed again; the pod software must not start"
+		exit 1
+	fi ;;
+remove)
+	remove
+	say "packet filter rules removed (the /etc/hosts block stays)" ;;
+status)
+	applied || { say "not applied"; exit 1; }
+	say "applied" ;;
+*) echo "usage: eight-firewall apply|remove|status" >&2; exit 1 ;;
+esac

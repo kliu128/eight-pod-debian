@@ -4,31 +4,46 @@ Debian 13 (trixie) with Debian's own 6.12 kernel packages on the Eight Sleep Pod
 (MediaTek MT8365, 4 GB RAM, eMMC, MT7663 WiFi/Bluetooth on SDIO), set up so that a kernel upgrade
 is `apt upgrade`.
 
-Everything here was developed and tested by booting Debian **from RAM**: the stock OS kexecs into
-a Debian image held in memory, and a power cycle or reset returns the hub to stock. Nothing in
-this repository writes to the hub's flash.
+It installs next to the stock OS, not over it: the hub's eMMC has two boot slots, stock stays in
+slot a and Debian goes into slot b. The vendor U-Boot counts every boot of slot b and returns to
+slot a by itself after three boots that Debian did not mark healthy.
 
 ## Status
 
-One full pass ran on a real hub on 2026-12-10 (UTC), without manual fixes:
+Installed and running on one real hub since 2026-12-12 (UTC):
 
-1. Debian RAM image boots from the stock OS (6.12.117), WiFi and Tailscale up after about 30 s.
-2. `apt upgrade` in RAM installs 6.12.121; DKMS rebuilds the WiFi module; the boot menu is updated.
-3. kexec into the upgraded kernel, the way U-Boot would boot the menu's default entry.
-4. The stock Eight services (frank, Capybara, free-sleep, NATS) run on Debian from the read-only
-   stock partitions; both MCUs come up and the free-sleep API answers.
-5. Controlled return to the stock OS. The eight eMMC areas that stock does not write itself hash
-   the same as before the test.
+1. Slot b's old contents, the U-Boot environment and the areas nothing here writes were imaged to
+   the hub's own data partition and read back (`device/backup-stock.sh`).
+2. `eight-install`, run from the Debian RAM image, wrote slot b: Debian 13 with kernel 6.12.117
+   on `rootfs_b`, one FIT image and the boot menu on `boot_b`. Slot a, recovery, the boot
+   loaders and the firmware partition hash the same as before.
+3. The Eight software (frank, Capybara, NATS) and free-sleep are copied onto the Debian root and
+   run there on Debian's libraries. Nothing is mounted from the stock root.
+4. Debian boots from U-Boot: reachable about 30 s after the kernel starts, marked healthy after
+   about 150 s.
+5. `device/verify-pod.sh` on Debian booted that way: every sensor stream fresh, both MCUs in
+   firmware state (49 checks, 0 failed); heating, cooling, pump and LED respond on both sides
+   like they do on stock (92 checks, 0 failed; the pod's state is restored afterwards).
+   The alarm motors start and stop on both sides (`--vibrate`; the sensor MCU reports each run).
+6. Reboots: a normal reboot, a hard reset without shutdown and a hardware-watchdog reset all
+   came back on Debian. `to-stock.sh` and `to-debian.sh` switch between the two systems. A
+   test kernel in slot b that never marked itself healthy ended on stock by itself.
 
-Not covered, because they need a write to flash or a person at the device:
+The fifth boot of the installed system numbered the serial ports differently, and frank, which
+opens them by name, wrote the sensor MCU's firmware image to the "frozen" MCU (pumps and TECs).
+That MCU refused the image and stayed in its boot loader until the next correctly numbered boot
+flashed it again. frank is now started through `eight-uart-pin`, which gives it the ports by
+hardware address; see the table below. Two later boots numbered the ports differently again
+(another order), and frank reached both MCUs on the right ports.
 
-- booting Debian from U-Boot (cold boot), and anything persistent;
+Not covered:
+
+- a power cycle (every restart so far was a reset; nobody was at the device);
 - Bluetooth (the driver loads; nothing was paired);
-- heating and cooling (the pod's state was only read, never changed).
-
-Changed after that pass and not yet run on a hub: the `WIFI_PREFER` staging option,
-`eight-wifi-cal` and `ramlog` built into the image instead of coming from an overlay, and the
-free-sleep origin read from the stock unit. The image still builds and passes its QEMU tests.
+- priming under Debian (the test has an option for it; not run);
+- `restore-stock.sh --yes` (writing the backup images back) - its plan and verify modes ran;
+- a kernel upgrade on the installed hub. It passes in the emulator (`image/install-test.sh`)
+  and ran in the RAM image on the hub before the install.
 
 ## What the board needs beyond plain Debian
 
@@ -41,13 +56,27 @@ free-sleep origin read from the stock unit. The image still builds and passes it
 | mt76 reads the chip's nearly empty OTP and transmits at 3 dBm | `eight-wifi-cal` puts the calibration file the stock OS ships into the DTB (`mediatek,eeprom-data`); measured 20 dBm afterwards | `image/rootfs-full/usr/local/sbin/eight-wifi-cal` |
 | Opening an MCU UART while the MCU is sending can leave the transmitter held by a stray XOFF (3 of 12 opens in one test), and the Eight services then cannot talk to the MCU | `uart-xon --watch` notices the held transmitter and releases it; the cause in the 8250 driver is suspected, not proven | `image/src/uart-xon.c`, `eight-uart-unhold.service` |
 | `8250_mtk` numbers the UARTs in probe order, so `ttyS0` is not always the console | Stable `/dev/ttyEight0..2` names, and no `console=ttyS0` on the installed system's command line | `60-eight-uart.rules`, `image/rootfs-full/etc/default/u-boot` |
+| frank opens the MCU links as `/dev/ttyS1` and `/dev/ttyS2`; with the numbering above not stable it can end up on the wrong MCU and overwrite its firmware | `eight-uart-pin` starts frank in a mount namespace where those names are the ports at 11003000 and 11004000, checks that, and does not start frank otherwise. The boot-health rule requires frank to be running | `install/stack/eight-uart-pin`, `image/container/test-uart-pin.sh` |
 | Nothing auto-loads CPU frequency scaling | `mediatek-cpufreq` in `modules-load.d` | `image/rootfs/etc/modules-load.d/` |
 | kexec does not reset the MT7663, and the next kernel cannot probe it | `eight-handover` detaches the drivers and pulses the chip's reset line before `kexec -e` | `image/rootfs/usr/local/sbin/eight-handover` |
+| The vendor U-Boot keeps at most eight memory reservations while it starts a kernel; a device tree with many `/reserved-memory` nodes makes it reset in `bootm` | The board tree reserves one RAM-log region (three nodes with the two firmware ones); `eight-boot-sync` refuses a tree with more | `dts/`, `eight-boot-sync` |
+| U-Boot reads only FAT, boots a FIT image, limits the kernel arguments to 255 characters and drops the initrd when a menu entry names a device tree | `eight-boot-sync` builds one FIT (kernel, initrd, board DTB, sha256) per kernel on `boot_b` and writes a menu of `kernel` + `append` lines only, from the kernel and initramfs hooks | `image/rootfs-full/usr/local/sbin/eight-boot-sync` |
+| A menu whose default entry cannot be loaded would leave U-Boot at its prompt | The menu's last entry is a copy of the stock kernel with the stock root: U-Boot goes on to it | `install/eight-install`, `eight-boot-sync` |
+| The Eight binaries are built for the vendor's Yocto root | `eight-stack-copy` copies them with the few libraries Debian lacks (ICU 70, libnats, Python 3.10 for free-sleep's venv) and installs units, the stock packet filter and the vendor-cloud host block | `install/stack/` |
 
-The hub is reachable over WiFi only, so the image also carries a safety net: `eight-wdt-guard`
-is the only feeder of the hardware watchdog and resets the SoC (back to stock) when a dead-man
-timer runs out, when the network has been unhealthy for too long, or when the return script
-hangs. `eight-net-health` tests real traffic to the gateway, not just link state.
+The hub is reachable over WiFi only, so the system carries a safety net. `eight-wdt-guard` is
+the only feeder of the hardware watchdog. `eight-net-health` tests real traffic to the gateway,
+not just link state.
+
+- RAM image: a dead-man timer, an unhealthy network or a hung return script resets the SoC, and
+  a reset boots stock.
+- Installed system: a reset boots Debian again, so the rules differ (`eight-boot-health`,
+  `/etc/default/eight-boot`). A boot counts as good once the network has held for 120 s and the
+  pod software is up; only then is U-Boot's retry counter put back to 3. A boot that never gets
+  a network reboots after 10 minutes. A later outage restarts the WiFi services, re-probes the
+  card, and reboots after 30 minutes, at most once in 6 hours.
+- U-Boot leaves its own 16 s watchdog running when it starts a kernel, so a kernel that hangs
+  early is reset and counted.
 
 ## Layout
 
@@ -56,11 +85,19 @@ hangs. `eight-net-health` tests real traffic to the gateway, not just link state
 - `dkms/` - the `mt7663s-dkms` package; see `dkms/README.md`.
 - `image/` - builds the Debian root in Docker and tests it in QEMU. `rootfs/` is in every image;
   `rootfs-full/` adds apt, DKMS and the upgrade scripts; `src/` holds the small C helpers.
-- `device/` - scripts for the RAM test on a real hub: `go-debian.sh` stages and starts it,
-  `hub.sh` is the ssh wrapper, `watch.sh` follows the hub across boots. The `final-*.sh` scripts
-  are the checks of the pass described above.
-- `device/overlay-emmc/` - RAM-test extras: forces the eMMC read-only and runs the stock Eight
-  services from the stock partitions (`eight-stock-mount`, `eight-stock-fw`, `eight-stock-run`).
+- `install/` - `eight-install` (runs in the RAM image, writes slot b), `fit-extract.py`, and
+  `stack/`: the copy of the Eight and free-sleep software onto the Debian root.
+- `device/` - scripts run from another machine against the hub. `hub.sh` is the ssh wrapper.
+  - RAM boot: `go-debian.sh`, `watch.sh`, `ramfetch.sh` (reads the RAM log after a reset).
+  - Install: `backup-stock.sh`, `rehearse-installed.sh`, `slot-status.sh`, `to-debian.sh`,
+    `to-stock.sh`, `restore-stock.sh`.
+  - `verify-pod.sh`: checks services, MCUs and sensor streams (`passive`), and drives heating,
+    cooling and the LED on each side and restores the state (`active --yes`). Works on both
+    systems.
+  - `proof/`: a minimal FIT image that only logs to RAM, used to find out what the vendor
+    U-Boot accepts before anything real was installed.
+- `device/overlay-emmc/` - RAM-test extras from before the installer existed: runs the stock
+  Eight services from the read-only stock partitions.
 - `device/overlay-ramlog/` - RAM-test extra: a log in RAM that survives a SoC reset.
 
 ## Building
@@ -73,8 +110,13 @@ dkms/build-deb.sh                  # build/debs/mt7663s-dkms_1.0_all.deb
 dkms/build-module.sh               # build/modules/<release>/mt7663s.ko (for the lean image)
 image/build.sh kexec               # build/kexec-static
 image/build.sh test                # lean image in build/, then the QEMU tests
-VARIANT=full image/build.sh        # upgrade-drill image in build-full/
+VARIANT=full image/build.sh        # full image in build-full/: apt, DKMS, the installer
 image/drill-test.sh a              # the upgrade drill in a chroot; b2 runs it in QEMU
+image/install-test.sh all          # install on a disk image with the hub's partition table,
+                                   # boot it under U-Boot 2022.04 in QEMU, upgrade the kernel
+image/build.sh test installed      # the installed-system health rules in QEMU
+docker run --rm --privileged -v "$PWD":/src:ro debian:trixie \
+    sh /src/image/container/test-uart-pin.sh /src/install/stack/eight-uart-pin
 ```
 
 The image build puts this machine's public SSH keys (`~/.ssh/*.pub`) into root's
@@ -82,33 +124,67 @@ The image build puts this machine's public SSH keys (`~/.ssh/*.pub`) into root's
 
 ## Running on a hub
 
-Read `device/go-debian.sh` and `image/rootfs/usr/local/sbin/eight-wdt-guard` first. The test
-resets the hub on purpose whenever something looks wrong, and every reset is a cold boot of the
-stock OS.
+Read `device/go-debian.sh`, `install/eight-install` and
+`image/rootfs/usr/local/sbin/eight-wdt-guard` first. The hub is reset on purpose whenever
+something looks wrong.
 
 ```sh
 cp device/local.env.example device/local.env     # hub name, preferred WiFi network
 cd device
-BUILD=../build-full OVERLAY="overlay-ramlog overlay-emmc" ./go-debian.sh emmc
-./watch.sh <boot id> 12
 ```
 
-WiFi profiles, SSH host keys and Tailscale state are copied from the stock OS into the RAM image
-inside the hub. They are not read on the machine that runs these scripts.
+From RAM only (nothing is written; a reset returns to stock):
+
+```sh
+BUILD=../build-full ./go-debian.sh emmc
+```
+
+Install into slot b, in the order it was done on the hub:
+
+```sh
+./hub.sh 'bash -s' < backup-stock.sh             # on stock: images to /persistent/eight-backup
+BUILD=../build-full DEADMAN_MIN=45 ./go-debian.sh emmc    # Debian from RAM
+./hub.sh 'eight-install --dry-run'
+./hub.sh 'eight-install --yes'                   # writes boot_b and rootfs_b only
+./hub.sh 'eight-return.sh ok'                    # back to stock; U-Boot still boots slot a
+./rehearse-installed.sh                          # kexec the installed system; a reset lands in stock
+./verify-pod.sh passive                          # then: active --yes
+./hub.sh 'systemctl reboot'                      # back to stock
+./to-debian.sh --yes --reboot                    # from now on U-Boot boots slot b
+```
+
+`to-debian.sh --once` allows a single boot attempt instead of three (tested in the emulator
+only).
+
+Afterwards:
+
+```sh
+./slot-status.sh                  # what runs, what boots next, the backups
+./to-stock.sh --yes --reboot      # boot stock (slot a); Debian stays installed
+./to-debian.sh --yes --reboot     # boot Debian again
+./restore-stock.sh --yes          # from stock: write the saved slot b images back
+```
+
+WiFi profiles, SSH host keys and Tailscale state are copied from the stock OS inside the hub.
+They are not read on the machine that runs these scripts. The two systems share the data
+partition (`/persistent`) and the same Tailscale identity.
 
 ## Known gaps
 
-- `eight-stock-run stop` leaves the stock root's `sys/fs/cgroup` mounted, so
-  `eight-stock-mount umount` reports a busy mount.
-- With the stock firewall rules mirrored (`eight-stock-fw apply`), apt downloads were blocked in
-  testing; upgrade before applying them.
-- The first start of Capybara after boot can fail once on a held MCU UART; systemd restarts it
-  after the watcher has released the port.
-- The first Debian boot of a run still transmits at 3 dBm: the calibration is put into the DTB
-  that the *next* kernel boots with.
+- The installed system's upgrades have only been exercised in the emulator and in RAM. `boot_b`
+  is 166 MiB: two kernels (about 50 MB each) and the stock fallback kernel fit, a third does not;
+  `eight-boot-sync` drops the oldest FIT first.
+- The Eight binaries and free-sleep's Node and Python are copies from the stock OS and are not
+  updated by apt.
+- A vendor update that rewrites slot b would overwrite Debian. The vendor's updater is masked on
+  the hub this ran on.
+- Both systems use one Tailscale node key, each from its own copy of the state.
+- Do not unbind the `mt6577-uart` driver on a running system: re-binding a port oopsed in
+  `serial8250_console_setup` (6.12.117), and the ports keep their numbers anyway.
+- Very short ssh sessions leave failed `session-*.scope` units, so `systemctl
+  is-system-running` says "degraded". The health rules do not use it.
 - The SDIO interrupt rate under the Debian driver is high (about 19 k/s). Not investigated.
-- `eight-fw-setenv` is a stub that only logs. The U-Boot trial/fallback logic has never written
-  a real environment.
+- RAM image only: `eight-stock-run stop` leaves the stock root's `sys/fs/cgroup` mounted.
 
 ## Licenses
 
