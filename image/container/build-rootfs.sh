@@ -287,9 +287,16 @@ sc enable ssh.service NetworkManager.service systemd-timesyncd.service
 [ "$VARIANT" != full ] || sc enable eight-boot-success.path eight-mt76-trial-proven.path
 sc mask serial-getty@.service getty@.service console-getty.service \
 	NetworkManager-wait-online.service systemd-networkd-wait-online.service \
-	systemd-firstboot.service apt-daily.timer apt-daily-upgrade.timer \
+	systemd-firstboot.service \
 	e2scrub_all.timer e2scrub_reap.service fstrim.timer \
 	kexec-load.service kexec.service systemd-pstore.service
+# Automatic updates (unattended-upgrades): only the image that gets installed has them.
+# Drop-ins on the two apt services keep them off while that image runs from RAM.
+if [ "$VARIANT" = full ]; then
+	sc enable apt-daily.timer apt-daily-upgrade.timer
+else
+	sc mask apt-daily.timer apt-daily-upgrade.timer
+fi
 sc set-default multi-user.target
 
 # out-of-tree WiFi module

@@ -28,6 +28,8 @@ Installed and running on one real hub since 2026-12-12 (UTC):
 6. Reboots: a normal reboot, a hard reset without shutdown and a hardware-watchdog reset all
    came back on Debian. `to-stock.sh` and `to-debian.sh` switch between the two systems. A
    test kernel in slot b that never marked itself healthy ended on stock by itself.
+   free-sleep's own daily reboot job has since restarted the hub with nobody watching; it came
+   back healthy.
 7. `apt upgrade` on the installed hub: kernel 6.12.117 to 6.12.121 with 26 other packages.
    DKMS rebuilt the WiFi module, `eight-boot-sync` wrote the new FIT image and the menu (new
    kernel, old kernel, stock), and the hub rebooted into the new kernel through U-Boot and
@@ -36,6 +38,12 @@ Installed and running on one real hub since 2026-12-12 (UTC):
    seconds. Two bugs in the kernel's `mt76` driver caused it; with a DKMS package that rebuilds
    `mt76.ko` with both fixed, the same download holds 22.8 MB/s over 30 s. See the table below
    and `dkms/README.md`.
+9. Automatic updates: `unattended-upgrades` installs Debian's security and stable updates once
+   a day. The kernel, the firmware and the tools that build the initrd and the boot image are
+   held back for an `apt upgrade` by hand; nothing reboots the hub and no package is removed.
+   On the hub both timer-started services have run through systemd, with nothing waiting to
+   upgrade. `image/auto-upgrades-test.sh` shows in a container that waiting updates go in
+   while a waiting kernel update is left alone. See "Updates" below.
 
 The fifth boot of the installed system numbered the serial ports differently, and frank, which
 opens them by name, wrote the sensor MCU's firmware image to the "frozen" MCU (pumps and TECs).
@@ -99,6 +107,7 @@ not just link state.
   - RAM boot: `go-debian.sh`, `watch.sh`, `ramfetch.sh` (reads the RAM log after a reset).
   - Install: `backup-stock.sh`, `rehearse-installed.sh`, `slot-status.sh`, `to-debian.sh`,
     `to-stock.sh`, `restore-stock.sh`.
+  - `update-status.sh`: the last automatic update runs, what is waiting, the next run.
   - `verify-pod.sh`: checks services, MCUs and sensor streams (`passive`), and drives heating,
     cooling and the LED on each side and restores the state (`active --yes`). Works on both
     systems.
@@ -124,6 +133,7 @@ image/drill-test.sh a              # the upgrade drill in a chroot; b2 runs it i
 image/install-test.sh all          # install on a disk image with the hub's partition table,
                                    # boot it under U-Boot 2022.04 in QEMU, upgrade the kernel
 image/build.sh test installed      # the installed-system health rules in QEMU
+image/auto-upgrades-test.sh        # the automatic-update settings in a plain Debian container
 docker run --rm --privileged -v "$PWD":/src:ro debian:trixie \
     sh /src/image/container/test-uart-pin.sh /src/install/stack/eight-uart-pin
 ```
@@ -178,12 +188,45 @@ WiFi profiles, SSH host keys and Tailscale state are copied from the stock OS in
 They are not read on the machine that runs these scripts. The two systems share the data
 partition (`/persistent`) and the same Tailscale identity.
 
+### Updates
+
+The installed system updates itself (`image/rootfs-full/etc/apt/apt.conf.d/52eight-unattended-upgrades`):
+
+- Once a day `apt-daily.timer` refreshes the package lists (17:00) and
+  `apt-daily-upgrade.timer` runs `unattended-upgrades` (18:00), each up to 15 minutes late.
+  The times are in the hub's timezone, UTC unless somebody set one; change them in the two
+  `10-eight.conf` drop-ins under `/etc/systemd/system/`. An upgrade of NetworkManager or
+  wpa_supplicant drops WiFi for a few seconds. free-sleep's "reboot daily" restarts the hub at
+  an hour of its own timezone setting: keep the upgrade well before it.
+- It takes the release, its `-updates` suite and its security suite.
+- Held back: `linux-image-*`, `linux-headers-*`, `linux-kbuild-*`, `linux-source-*`,
+  `firmware-*`, `initramfs-tools*`, `u-boot-*`, `libubootenv*`. A new kernel does nothing
+  until a reboot, and its first boot is a trial, so it is installed by hand together with a
+  reboot somebody watches. With free-sleep's daily reboot on, an unattended kernel would boot
+  within a day.
+- It never reboots the hub and never removes a package.
+- It runs only on an installed system (`/etc/eight-installed`), and only in a boot that
+  already counts as good (`/run/eight-boot-healthy`). A run that was missed is skipped.
+
+```sh
+./update-status.sh                # last runs, what is waiting, next run
+./hub.sh 'apt-get update && apt-get -y --with-new-pkgs upgrade'   # by hand: the held-back packages too
+./hub.sh 'systemctl reboot'       # then ./slot-status.sh and ./verify-pod.sh passive
+```
+
 ## Known gaps
 
 - `boot_b` is 166 MiB: two kernels (about 50 MB each) and the stock fallback kernel fit, a
   third does not; `eight-boot-sync` drops the oldest FIT first. One upgrade has run on the hub.
 - The Eight binaries and free-sleep's Node and Python are copies from the stock OS and are not
   updated by apt.
+- Nothing reports a failed automatic update or a kernel update that is waiting;
+  `device/update-status.sh` shows both when asked.
+- An automatic update of a package that is part of the initrd (udev or kmod, for example)
+  rebuilds the initrd, and `eight-boot-sync` then writes a new FIT image for the newest kernel.
+  The next boot uses it untried; three unhealthy boots in a row end in the stock OS.
+- The automatic-update settings were tested in a container and applied to the hub by hand; the
+  full image has not been rebuilt with them.
 - A vendor update that rewrites slot b would overwrite Debian. The vendor's updater is masked on
   the hub this ran on.
 - Both systems use one Tailscale node key, each from its own copy of the state.

@@ -1,0 +1,3 @@
+# Automatic Debian updates on an installed hub
+# (rootfs-full/etc/apt/apt.conf.d/52eight-unattended-upgrades).
+unattended-upgrades
