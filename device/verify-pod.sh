@@ -380,6 +380,15 @@ if [ "$MODE" = full ]; then
       /Updated status successfully/             { b = $0 }
       /No new data, retrying/                   { c = $0; n++ }
       END { print "check\t" a; print "health\t" b; print "nodata\t" c; print "nodata_count\t" n + 0 }'
+  sec fs.jobs
+  # free-sleep starts Python itself for its daily sleep-analysis and calibration jobs: what it
+  # started and what failed, in the current run of the service (they run once a day, so the
+  # window of the other log checks misses them)
+  if [ -n "$U_FS" ]; then
+    inv=$(systemctl show "$U_FS.service" -p InvocationID --value 2>/dev/null)
+    [ -z "$inv" ] || journalctl --no-pager -o short-unix "_SYSTEMD_INVOCATION_ID=$inv" 2>/dev/null | grep -E 'Executing: .*python|Execution error: Command failed' | cut -c1-320 | tail -n 40
+  fi
+
   sec stream.problems
   [ -z "$U_STREAM" ] || jrb -u "$U_STREAM" --since "@$((now - WIN))" | grep -E '\| *(ERROR|CRITICAL) *\||Traceback' | cut -c1-320 | tail -n 60
 
@@ -1091,6 +1100,18 @@ def cmd_passive(path, log_mins):
         emit('PASS', 'free-sleep error lines (last %d min)' % log_mins, 'none; %s frank status polls logged in the last 30s' % polls)
     if fwarn or fben:
         emit('INFO', 'free-sleep other warn/error lines (last %d min)' % log_mins, top([strip(m) for m in fwarn + fben]))
+
+    jobs = [strip(re.sub(r'\x1b\[[0-9;]*m', '', m)) for ts, ident, m in d.journal('fs.jobs')]
+    jstart = [m for m in jobs if 'Executing: ' in m]
+    jfail = [m for m in jobs if 'Execution error' in m]
+    if not units.get('free-sleep', {}).get('unit'):
+        pass
+    elif jfail:
+        emit('FAIL', 'free-sleep Python jobs (since free-sleep started)', '%d started, %d failed; last: %s' % (len(jstart), len(jfail), jfail[-1][:220]))
+    elif jstart:
+        emit('PASS', 'free-sleep Python jobs (since free-sleep started)', '%d started (sleep analysis, sensor calibration), none failed' % len(jstart))
+    else:
+        emit('INFO', 'free-sleep Python jobs', 'none has run since free-sleep started (they run once a day)')
 
     serr = []; sben = []
     for ts, ident, msg in d.journal('stream.problems'):

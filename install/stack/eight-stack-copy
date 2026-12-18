@@ -137,6 +137,12 @@ check() {
 	case $v in v[0-9]*) ok "free-sleep's node runs ($v)" ;; *) fail "free-sleep's node does not run: $v" ;; esac
 	v=$(as_dac LD_LIBRARY_PATH="$COMPAT/lib" /home/dac/venv/bin/python -c 'import sys, ssl, sqlite3, ctypes, numpy, scipy.signal, pandas, cbor2, nats; print("%d.%d, prefix %s" % (sys.version_info[0], sys.version_info[1], sys.base_prefix))' 2>&1 | tail -n 1)
 	case $v in [0-9].*) ok "the venv's Python runs and imports its compiled modules ($v)" ;; *) fail "the venv's Python: $v" ;; esac
+	# free-sleep starts that interpreter itself for its daily sleep-analysis and calibration
+	# jobs: it has to start with nothing but the environment of free-sleep.service
+	fsenv=$(sed -n 's/^Environment=//p' "$DST/etc/systemd/system/free-sleep.service" 2> /dev/null | tr '\n' ' ')
+	# shellcheck disable=SC2086
+	v=$(as_dac env -i HOME=/home/dac $fsenv /home/dac/venv/bin/python -B -c 'import sqlite3, numpy, scipy.signal, pandas, cbor2, nats; print("starts")' 2>&1 | tail -n 1)
+	case $v in starts) ok "the venv's Python starts with the environment of free-sleep.service (sleep analysis, calibration)" ;; *) fail "the venv's Python does not start the way free-sleep.service starts it (sleep analysis, calibration): $v" ;; esac
 	v=$(in_dst /usr/local/bin/nats-server --version 2>&1)
 	case $v in nats-server*) ok "$v" ;; *) fail "nats-server does not run: $v" ;; esac
 

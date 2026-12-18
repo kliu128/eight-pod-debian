@@ -23,6 +23,11 @@ User=dac
 Environment=NODE_ENV=production
 Environment=VOLTA_HOME=/home/dac/.volta
 Environment=PATH=/home/dac/.volta/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
+# free-sleep starts the venv's Python itself for its daily sleep-analysis and sensor-calibration
+# jobs; that is the stock Python under /opt/eight-compat, which needs libpython from there.
+# Nothing in that directory has the name of a Debian library, so Node and the other programs
+# free-sleep starts are not affected.
+Environment=LD_LIBRARY_PATH=/opt/eight-compat/lib
 
 [Install]
 WantedBy=eight-stack.target

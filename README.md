@@ -34,6 +34,10 @@ Installed and running on one real hub since 2026-12-12 (UTC):
    DKMS rebuilt the WiFi module, `eight-boot-sync` wrote the new FIT image and the menu (new
    kernel, old kernel, stock), and the hub rebooted into the new kernel through U-Boot and
    was marked healthy. Both sides were heating at the time and carried on across the reboot.
+   A second one (6.12.121 to 6.12.122) was the first with `mt76-reorder-fix-dkms` installed:
+   the kernel hook built both modules, `eight-boot-sync` dropped the oldest FIT image to make
+   room, and the hub came back on the new kernel with the rebuilt `mt76.ko` (a 154 MB
+   download at 20 MB/s).
 8. WiFi receive: a download to the hub used to fall from 15-30 MB/s to about 0.5 MB/s within
    seconds. Two bugs in the kernel's `mt76` driver caused it; with a DKMS package that rebuilds
    `mt76.ko` with both fixed, the same download holds 22.8 MB/s over 30 s. See the table below
@@ -44,6 +48,11 @@ Installed and running on one real hub since 2026-12-12 (UTC):
    On the hub both timer-started services have run through systemd, with nothing waiting to
    upgrade. `image/auto-upgrades-test.sh` shows in a container that waiting updates go in
    while a waiting kernel update is left alone. See "Updates" below.
+10. Alarms: a scheduled free-sleep alarm ran on the installed hub, and the bed's own piezo
+    sensor shows it: pulses around 120 Hz at the times the sensor MCU logs, growing with the
+    drive level and gone when the alarm ends. (The hub keeps the last 24 hours of raw sensor
+    data in its NATS JetStream stream `raw`.) An alarm on the other side, where nobody lay,
+    shows the same pulses more weakly.
 
 The fifth boot of the installed system numbered the serial ports differently, and frank, which
 opens them by name, wrote the sensor MCU's firmware image to the "frozen" MCU (pumps and TECs).
@@ -51,6 +60,14 @@ That MCU refused the image and stayed in its boot loader until the next correctl
 flashed it again. frank is now started through `eight-uart-pin`, which gives it the ports by
 hardware address; see the table below. Two later boots numbered the ports differently again
 (another order), and frank reached both MCUs on the right ports.
+
+On its first day on Debian free-sleep's daily sleep-analysis and sensor-calibration jobs failed:
+free-sleep starts the venv's Python itself, and its unit did not carry the library path that
+interpreter needs (the stream's unit did). `free-sleep.service` sets it now,
+`eight-stack-copy --check` starts the interpreter with nothing but that unit's environment, and
+`verify-pod.sh passive` reports a job that failed since free-sleep started. Run on the hub the
+way free-sleep starts it, the analysis then read the night's data from JetStream and wrote the
+sleep record and its movement rows.
 
 Not covered:
 
@@ -108,6 +125,9 @@ not just link state.
   - Install: `backup-stock.sh`, `rehearse-installed.sh`, `slot-status.sh`, `to-debian.sh`,
     `to-stock.sh`, `restore-stock.sh`.
   - `update-status.sh`: the last automatic update runs, what is waiting, the next run.
+  - `free-sleep-alarm-both-sides.sh`: optional change to free-sleep for a bed one person
+    sleeps in: a side in away mode follows the other side's alarm (`status`, `apply`,
+    `revert`, `test --yes`).
   - `verify-pod.sh`: checks services, MCUs and sensor streams (`passive`), and drives heating,
     cooling and the LED on each side and restores the state (`active --yes`). Works on both
     systems.
@@ -195,7 +215,9 @@ The installed system updates itself (`image/rootfs-full/etc/apt/apt.conf.d/52eig
 - Once a day `apt-daily.timer` refreshes the package lists (17:00) and
   `apt-daily-upgrade.timer` runs `unattended-upgrades` (18:00), each up to 15 minutes late.
   The times are in the hub's timezone, UTC unless somebody set one; change them in the two
-  `10-eight.conf` drop-ins under `/etc/systemd/system/`. An upgrade of NetworkManager or
+  `10-eight.conf` drop-ins under `/etc/systemd/system/`. (On the hub this ran on, a
+  `timedatectl` that nothing here issues set the owner's zone a day after the install, and
+  both runs moved with it.) An upgrade of NetworkManager or
   wpa_supplicant drops WiFi for a few seconds. free-sleep's "reboot daily" restarts the hub at
   an hour of its own timezone setting: keep the upgrade well before it.
 - It takes the release, its `-updates` suite and its security suite.
@@ -227,6 +249,9 @@ The installed system updates itself (`image/rootfs-full/etc/apt/apt.conf.d/52eig
   The next boot uses it untried; three unhealthy boots in a row end in the stock OS.
 - The automatic-update settings were tested in a container and applied to the hub by hand; the
   full image has not been rebuilt with them.
+- With `free-sleep-alarm-both-sides.sh` applied, a double tap is expected to stop only the
+  alarm of the side that was tapped (not tried). A free-sleep update removes the change until
+  `apply` is run again.
 - A vendor update that rewrites slot b would overwrite Debian. The vendor's updater is masked on
   the hub this ran on.
 - Both systems use one Tailscale node key, each from its own copy of the state.
