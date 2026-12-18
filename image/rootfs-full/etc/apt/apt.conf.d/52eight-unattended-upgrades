@@ -1,5 +1,6 @@
 // Eight Pod: an installed hub keeps itself patched (unattended-upgrades), except for
-// what only a reboot applies. Nothing here reboots the hub or removes a package.
+// what only a reboot applies. Nothing here reboots the hub, and the only packages it
+// removes are kernels that are no longer needed (eight-kernel-prune).
 // Sorts after Debian's 20auto-upgrades and 50unattended-upgrades.
 
 APT::Periodic::Update-Package-Lists "1";
@@ -28,7 +29,9 @@ Unattended-Upgrade::Package-Blacklist {
 
 Unattended-Upgrade::Automatic-Reboot "false";
 
-// The kernel kept as the second boot entry is "unused" to apt: never remove anything.
+// unattended-upgrades removes nothing. (Its Remove-Unused-Kernel-Packages does not match
+// Debian's kernel package names anyway.) Old kernels are removed by eight-kernel-prune,
+// which apt-daily-upgrade.service runs afterwards.
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "false";
 Unattended-Upgrade::Remove-New-Unused-Dependencies "false";
 Unattended-Upgrade::Remove-Unused-Dependencies "false";

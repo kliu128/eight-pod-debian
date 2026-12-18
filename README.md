@@ -44,7 +44,8 @@ Installed and running on one real hub since 2026-12-12 (UTC):
    and `dkms/README.md`.
 9. Automatic updates: `unattended-upgrades` installs Debian's security and stable updates once
    a day. The kernel, the firmware and the tools that build the initrd and the boot image are
-   held back for an `apt upgrade` by hand; nothing reboots the hub and no package is removed.
+   held back for an `apt upgrade` by hand; nothing reboots the hub, and only kernels that can
+   no longer be booted are removed.
    On the hub both timer-started services have run through systemd, with nothing waiting to
    upgrade. `image/auto-upgrades-test.sh` shows in a container that waiting updates go in
    while a waiting kernel update is left alone. See "Updates" below.
@@ -226,7 +227,11 @@ The installed system updates itself (`image/rootfs-full/etc/apt/apt.conf.d/52eig
   until a reboot, and its first boot is a trial, so it is installed by hand together with a
   reboot somebody watches. With free-sleep's daily reboot on, an unattended kernel would boot
   within a day.
-- It never reboots the hub and never removes a package.
+- It never reboots the hub. The only packages that are removed are old kernels: after the
+  upgrade run `eight-kernel-prune` takes what `apt autoremove` would, narrowed to the image,
+  headers and kbuild packages of a version that is neither running nor has a FIT image on
+  `boot_b` any more. (unattended-upgrades' own option for this does not match Debian's kernel
+  package names.) On the hub it removed 6.12.117 once 6.12.122 was running.
 - It runs only on an installed system (`/etc/eight-installed`), and only in a boot that
   already counts as good (`/run/eight-boot-healthy`). A run that was missed is skipped.
 

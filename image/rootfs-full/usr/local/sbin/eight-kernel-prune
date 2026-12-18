@@ -1,0 +1,45 @@
+#!/bin/sh
+# Eight Pod: remove kernels that are no longer needed, after the daily upgrade run.
+#
+# unattended-upgrades cannot do it: its Remove-Unused-Kernel-Packages matches version-numbered
+# names of another shape than Debian's ("linux-image-6.12.117+deb13-arm64").
+#
+# What goes is what "apt-get autoremove" would take, narrowed to the image, headers and kbuild
+# packages of a kernel version. apt itself keeps the running kernel, the newest one and the one
+# before it. On top of that a version stays while it is running or while /boot/uboot still has
+# its FIT image, so nothing U-Boot can boot is ever removed. Nothing else is touched: if apt
+# wants to take anything besides the packages named here, nothing is removed.
+#
+#   eight-kernel-prune            remove them
+#   eight-kernel-prune --dry-run  say what would go
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export DEBIAN_FRONTEND=noninteractive LC_ALL=C
+UB=${EIGHT_UBOOT_DIR:-/boot/uboot}
+DRY=0; [ "${1:-}" = --dry-run ] && DRY=1
+say() { echo "eight-kernel-prune: $*"; }
+
+running=$(uname -r)
+plan=$(apt-get -s autoremove 2> /dev/null | sed -n 's/^Remv \([^ ]*\).*/\1/p') || { say "apt-get -s autoremove failed"; exit 1; }
+list=
+for p in $plan; do
+	case $p in linux-image-[0-9]*|linux-headers-[0-9]*|linux-kbuild-[0-9]*) ;; *) continue ;; esac
+	v=${p#linux-image-}; v=${v#linux-headers-}; v=${v#linux-kbuild-}
+	v=${v%-unsigned}; v=${v%-common}; v=${v%-arm64}          # 6.12.117+deb13
+	[ -n "$v" ] || continue
+	case $running in "$v"|"$v"-*) say "keeping $p: version of the running kernel"; continue ;; esac
+	fit=$(echo "$v" | tr '+' '_')
+	if ls "$UB"/debian-"$fit"-*.itb > /dev/null 2>&1; then say "keeping $p: $UB still has a boot image of $v"; continue; fi
+	list="$list $p"
+done
+list=$(echo $list)
+if [ -z "$list" ]; then say "no old kernel to remove"; exit 0; fi
+
+# apt has to agree that exactly these go and nothing else
+sim=$(apt-get -s purge $list 2> /dev/null | sed -n 's/^\(Remv\|Purg\) \([^ ]*\).*/\2/p' | sort -u | tr '\n' ' ')
+want=$(echo "$list" | tr ' ' '\n' | sort -u | tr '\n' ' ')
+if [ "$sim" != "$want" ]; then say "not removing anything: apt would take [$sim] for [$want]"; exit 1; fi
+if [ "$DRY" = 1 ]; then say "would remove: $list"; exit 0; fi
+say "removing: $list"
+apt-get -y purge $list || { say "apt-get purge failed"; exit 1; }
+say "removed; root has $(df -m / | awk 'NR==2 { print $4 }') MiB free"

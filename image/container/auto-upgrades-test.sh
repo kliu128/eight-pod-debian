@@ -135,6 +135,10 @@ for u in apt-daily.timer apt-daily-upgrade.timer; do
 done
 check "apt-daily.service: installed hub only" grep -qx 'ConditionPathExists=/etc/eight-installed' "$SRC/systemd/system/apt-daily.service.d/10-eight.conf"
 check "apt-daily-upgrade.service: installed hub only" grep -qx 'ConditionPathExists=/etc/eight-installed' "$SRC/systemd/system/apt-daily-upgrade.service.d/10-eight.conf"
+check "apt-daily-upgrade.service: runs eight-kernel-prune afterwards, failure tolerated" grep -qx 'ExecStartPost=-/usr/local/sbin/eight-kernel-prune' "$SRC/systemd/system/apt-daily-upgrade.service.d/10-eight.conf"
+check "eight-kernel-prune parses and is executable" sh -c "sh -n /image/rootfs-full/usr/local/sbin/eight-kernel-prune && test -x /image/rootfs-full/usr/local/sbin/eight-kernel-prune"
+prune=$(/image/rootfs-full/usr/local/sbin/eight-kernel-prune --dry-run 2>&1 | tail -n 1)
+check "eight-kernel-prune --dry-run: nothing to remove here ($prune)" test "$prune" = "eight-kernel-prune: no old kernel to remove"
 check "apt-daily-upgrade.service: only in a boot that counts as good" grep -qx 'ConditionPathExists=/run/eight-boot-healthy' "$SRC/systemd/system/apt-daily-upgrade.service.d/10-eight.conf"
 
 echo
